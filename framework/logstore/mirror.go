@@ -2,7 +2,9 @@ package logstore
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -237,4 +239,55 @@ func (m *objectMirror) close(ctx context.Context) {
 			m.logger.Warn("objectstore mirror: error closing store for route %s: %v", route.name, err)
 		}
 	}
+}
+
+// openMirrorRoutes opens and pings each route's store. A route whose bucket
+// cannot be reached fails startup, as the primary object store does, and
+// closes the stores already opened.
+func openMirrorRoutes(ctx context.Context, routes []ObjectStorageRoute, logger schemas.Logger) ([]*mirrorRoute, error) {
+	opened := make([]*mirrorRoute, 0, len(routes))
+	closeOpened := func() {
+		for _, route := range opened {
+			_ = route.store.Close()
+		}
+	}
+	for _, cfg := range routes {
+		store, err := objectstore.NewObjectStore(ctx, cfg.ObjectStorage, logger)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("object storage route %q: %w", cfg.Name, err)
+		}
+		if err := store.Ping(ctx); err != nil {
+			_ = store.Close()
+			closeOpened()
+			return nil, fmt.Errorf("object storage route %q: ping: %w", cfg.Name, err)
+		}
+		opened = append(opened, newMirrorRoute(cfg.Name, cfg.Match, store, cfg.ObjectStorage))
+	}
+	return opened, nil
+}
+
+// validateRouteDestinations rejects a route that writes where the primary
+// object store does: same store type, bucket, endpoint and key prefix. Both
+// would use the same object keys on separate queues, so a route copy could
+// replace a newer primary object. The object format is not compared: reads
+// fall back to the other format's key, so the two would still collide.
+func validateRouteDestinations(primary *objectstore.Config, routes []ObjectStorageRoute) error {
+	if primary == nil {
+		return nil
+	}
+	for _, route := range routes {
+		cfg := route.ObjectStorage
+		if cfg == nil || cfg.Type != primary.Type || cfg.Bucket.GetValue() != primary.Bucket.GetValue() {
+			continue
+		}
+		if cfg.Endpoint.GetValue() != primary.Endpoint.GetValue() {
+			continue
+		}
+		if strings.Trim(cfg.GetPrefix(), "/") != strings.Trim(primary.GetPrefix(), "/") {
+			continue
+		}
+		return fmt.Errorf("object storage route %q uses the same bucket and prefix as object_storage; give the route its own prefix or bucket", route.Name)
+	}
+	return nil
 }
