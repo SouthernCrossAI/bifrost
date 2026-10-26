@@ -3580,3 +3580,520 @@ func TestNewLogStoreRoutesRequireObjectStorage(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "require object_storage")
 }
+
+// TestHybridRoutes_ExcludedRequestTypeIsMirrored checks that a request type
+// kept whole in the DB is still copied to a matching route, both when it is
+// created matching and when an update makes it match.
+func TestHybridRoutes_ExcludedRequestTypeIsMirrored(t *testing.T) {
+	hybrid, inner, primary, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"flagged": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked, GuardrailOutcomeDetected}},
+	})
+	hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.Create(ctx, inputBlock(chatEntry("excluded-blocked", at, "error", "blocked question"))))
+	copied := routeCopy(t, stores["flagged"], "flagged", at, "excluded-blocked", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "blocked question")
+	assert.Contains(t, copied["guardrail_debug"], "bedrock")
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("excluded-late", at, "processing", "late question")}))
+	output := "flagged answer"
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "excluded-late", Status: "success",
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+		GuardrailDebugParsed: &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{
+			{Phase: "output", RuleName: "toxicity", GuardrailProvider: "azure", Action: schemas.GuardrailDetectionActionDetect},
+		}},
+	}}))
+	copied = routeCopy(t, stores["flagged"], "flagged", at, "excluded-late", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "late question", "the stored row's input is in the copy")
+	assert.Contains(t, copied["output_message"], output)
+	assert.Equal(t, "success", copied["status"])
+
+	row, err := inner.FindByID(ctx, "excluded-late")
+	require.NoError(t, err)
+	assert.Contains(t, row.OutputMessage, output, "the excluded row stays whole in the DB")
+	hybrid.Close(ctx)
+	assert.Zero(t, primary.Len(), "excluded rows are still never offloaded")
+}
+
+// excludedChatRoutes builds a store that keeps chat logs whole in the DB and
+// copies every chat log to the "chat" route.
+func excludedChatRoutes(t *testing.T) (*HybridLogStore, LogStore, *objectstore.InMemoryObjectStore) {
+	t.Helper()
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+	return hybrid, inner, stores["chat"]
+}
+
+// assistantMessage returns an assistant message with the given text.
+func assistantMessage(text string) *schemas.ChatMessage {
+	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+}
+
+// TestHybridRoutes_ExcludedRowSavedHiddenIsCopiedWhole checks an excluded row
+// saved hidden, so its input was offloaded, that a later update makes visible:
+// the copy still carries the input, read back from the stored object.
+func TestHybridRoutes_ExcludedRowSavedHiddenIsCopiedWhole(t *testing.T) {
+	hybrid, inner, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	saved := chatEntry("was-hidden", at, "processing", "hidden question")
+	saved.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, saved))
+	waitForOffload(t, inner, "was-hidden")
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "was-hidden", Status: "success", OutputMessageParsed: assistantMessage("visible answer")}}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "was-hidden", func(map[string]string) bool { return true })
+	assert.Equal(t, "success", copied["status"])
+	assert.Contains(t, copied["output_message"], "visible answer")
+	assert.Contains(t, copied["input_history"], "hidden question", "the offloaded input is in the copy")
+}
+
+// TestHybridRoutes_ExcludedUpdateLastSerializedValueWins checks two updates of
+// one excluded row in a batch, the first with a parsed output and the second
+// with only the serialized column: the copy holds the second, as the DB does.
+func TestHybridRoutes_ExcludedUpdateLastSerializedValueWins(t *testing.T) {
+	hybrid, inner, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("reparsed", at, "processing", "q")}))
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{
+		{ID: "reparsed", OutputMessageParsed: assistantMessage("first answer")},
+		{ID: "reparsed", Status: "success", OutputMessage: `{"role":"assistant","content":"second answer"}`},
+	}))
+	row, err := inner.FindByID(ctx, "reparsed")
+	require.NoError(t, err)
+	require.Contains(t, row.OutputMessage, "second answer", "the DB applies the later value")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "reparsed", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "second answer")
+	assert.NotContains(t, copied["output_message"], "first answer", "the earlier parsed value is not serialized over the later one")
+}
+
+// TestHybridRoutes_ExcludedVisibleUpdateAfterHiddenInBatch checks a hidden
+// update followed by a visible one for the same excluded row in one batch:
+// the copy of the visible update lands last.
+func TestHybridRoutes_ExcludedVisibleUpdateAfterHiddenInBatch(t *testing.T) {
+	hybrid, _, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("flipped", at, "processing", "q")}))
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{
+		{ID: "flipped", ContentHidden: true, OutputMessageParsed: assistantMessage("hidden answer")},
+		{ID: "flipped", Status: "success", OutputMessageParsed: assistantMessage("visible answer")},
+	}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "flipped", func(map[string]string) bool { return true })
+	assert.Equal(t, "success", copied["status"])
+	assert.Contains(t, copied["output_message"], "visible answer", "the later visible update is the final copy")
+	assert.Contains(t, copied["input_history"], `"q"`)
+}
+
+// TestHybridRoutes_ExcludedHiddenUpdateAfterVisibleInBatch checks an excluded
+// row saved hidden that gets a visible update and then a hidden one in one
+// batch: the copy holds the later answer, not the earlier one laid over it.
+func TestHybridRoutes_ExcludedHiddenUpdateAfterVisibleInBatch(t *testing.T) {
+	hybrid, inner, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	saved := chatEntry("ends-hidden", at, "processing", "hidden question")
+	saved.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, saved))
+	waitForOffload(t, inner, "ends-hidden")
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{
+		{ID: "ends-hidden", Status: "success", OutputMessageParsed: assistantMessage("earlier answer")},
+		{ID: "ends-hidden", ContentHidden: true, OutputMessageParsed: assistantMessage("final answer")},
+	}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "ends-hidden", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "final answer", "the last update of the batch is the final copy")
+	assert.NotContains(t, copied["output_message"], "earlier answer")
+	assert.Contains(t, copied["input_history"], "hidden question")
+	assert.Equal(t, "success", copied["status"])
+}
+
+// TestHybridRoutes_ExcludedVisibleHiddenVisibleInBatch checks a visible, a
+// hidden and another visible update of one excluded row in one batch: the
+// row gets one copy, written after the hidden upload, with the final state.
+func TestHybridRoutes_ExcludedVisibleHiddenVisibleInBatch(t *testing.T) {
+	hybrid, _, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("interleaved", at, "processing", "q")}))
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{
+		{ID: "interleaved", Model: "gpt-4o-mini", OutputMessageParsed: assistantMessage("first answer")},
+		{ID: "interleaved", ContentHidden: true, OutputMessageParsed: assistantMessage("hidden answer")},
+		{ID: "interleaved", Status: "success", OutputMessageParsed: assistantMessage("final answer")},
+	}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "interleaved", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "final answer", "the last visible update is the final copy")
+	assert.Equal(t, "success", copied["status"], "the last visible update's fields are in the copy")
+	assert.Equal(t, "gpt-4o-mini", copied["model"], "the first visible update's fields are in the copy")
+	assert.Contains(t, copied["input_history"], `"q"`)
+}
+
+// TestHybridRoutes_ExcludedMetadataOnlyUpdateIsCopied checks an update that
+// sets only the serialized metadata column of an excluded row: the copy holds
+// the new metadata, not the parsed map the saved row was read with.
+func TestHybridRoutes_ExcludedMetadataOnlyUpdateIsCopied(t *testing.T) {
+	hybrid, inner, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	entry := chatEntry("relabelled", at, "processing", "q")
+	entry.MetadataParsed = map[string]any{"team": "alpha"}
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{entry}))
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "relabelled", Status: "success", Metadata: new(`{"team":"beta"}`)}}))
+	row, err := inner.FindByID(ctx, "relabelled")
+	require.NoError(t, err)
+	require.NotNil(t, row.Metadata)
+	require.Contains(t, *row.Metadata, "beta", "the DB holds the new metadata")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "relabelled", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["metadata"], "beta")
+	assert.NotContains(t, copied["metadata"], "alpha", "the saved row's parsed metadata is not serialized over the update")
+}
+
+// TestHybridRoutes_ExcludedCopyWaitsForQueuedUpload checks an excluded row
+// saved hidden whose upload is still queued across two visible updates sent
+// in separate calls. The first update clears the hidden flag in the DB, so
+// the second sees a visible row with no object yet: its copy must still go
+// after the queued work, and carry the offloaded input.
+func TestHybridRoutes_ExcludedCopyWaitsForQueuedUpload(t *testing.T) {
+	ctx := context.Background()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	primary := &putHookObjectStore{InMemoryObjectStore: objectstore.NewInMemoryObjectStore()}
+	hybrid := newHybridLogStore(inner, primary, "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+	// The create's upload stays in flight until released.
+	release := make(chan struct{})
+	var held atomic.Bool
+	primary.beforePut = func() {
+		if held.CompareAndSwap(false, true) {
+			<-release
+		}
+	}
+
+	at := time.Now().UTC()
+	saved := chatEntry("lagging", at, "processing", "hidden question")
+	saved.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, saved))
+	require.Eventually(t, held.Load, 5*time.Second, 5*time.Millisecond, "the create's upload is in flight")
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "lagging", OutputMessageParsed: assistantMessage("first answer")}}))
+	row, err := inner.FindByID(ctx, "lagging")
+	require.NoError(t, err)
+	require.False(t, row.ContentHidden, "the first update cleared the hidden flag")
+	require.False(t, row.HasObject, "the create's upload has not landed")
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "lagging", Status: "success", OutputMessageParsed: assistantMessage("final answer")}}))
+
+	close(release)
+	require.NoError(t, hybrid.Close(ctx))
+
+	copied := routeCopy(t, chat, "chat", at, "lagging", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "final answer", "the last update is the final copy")
+	assert.Equal(t, "success", copied["status"])
+	assert.Contains(t, copied["input_history"], "hidden question", "the offloaded input is in the copy")
+}
+
+// lateMarkStore is an inner store that batches has_object flips and has not
+// applied them yet, as ClickHouse does between an upload and its mark flush.
+type lateMarkStore struct {
+	LogStore
+	release chan struct{}
+}
+
+func (s *lateMarkStore) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	<-s.release
+	return HasObjectMarkResult{}, nil
+}
+
+// batchUpdateHookStore runs a hook inside the inner BatchUpdate, which the
+// hybrid store calls after reading the rows and before queueing route copies.
+type batchUpdateHookStore struct {
+	LogStore
+	before func()
+}
+
+func (s *batchUpdateHookStore) BatchUpdate(ctx context.Context, entries []*Log) error {
+	if s.before != nil {
+		s.before()
+	}
+	return s.LogStore.BatchUpdate(ctx, entries)
+}
+
+// excludedChatHybridOver builds a hybrid store over inner and primary with a
+// chat route and chat.completion excluded from offload.
+func excludedChatHybridOver(inner LogStore, primary objectstore.ObjectStore) (*HybridLogStore, *objectstore.InMemoryObjectStore) {
+	hybrid := newHybridLogStore(inner, primary, "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+	return hybrid, chat
+}
+
+// TestHybridRoutes_ExcludedCopyBeforeMarkLands checks an excluded row saved
+// hidden whose object is written but whose has_object flip has not reached
+// the DB. After one visible update the row reads visible with no object; the
+// next update's copy must still carry the offloaded input.
+func TestHybridRoutes_ExcludedCopyBeforeMarkLands(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	inner := &lateMarkStore{LogStore: sqlite, release: make(chan struct{})}
+	primary := objectstore.NewInMemoryObjectStore()
+	hybrid, chat := excludedChatHybridOver(inner, primary)
+
+	at := time.Now().UTC()
+	saved := chatEntry("unmarked", at, "processing", "hidden question")
+	saved.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, saved))
+	require.Eventually(t, func() bool { return primary.Len() == 1 && hybrid.pendingBytes.Load() == 0 }, 5*time.Second, 5*time.Millisecond, "the create's object is written")
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "unmarked", OutputMessageParsed: assistantMessage("first answer")}}))
+	routeCopy(t, chat, "chat", at, "unmarked", func(copied map[string]string) bool { return strings.Contains(copied["output_message"], "first answer") })
+	row, err := sqlite.FindByID(ctx, "unmarked")
+	require.NoError(t, err)
+	require.False(t, row.ContentHidden || row.HasObject, "the row reads visible with no object: the flip has not landed")
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "unmarked", Status: "success", OutputMessageParsed: assistantMessage("final answer")}}))
+	close(inner.release)
+	require.NoError(t, hybrid.Close(ctx))
+
+	copied := routeCopy(t, chat, "chat", at, "unmarked", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "final answer")
+	assert.Equal(t, "success", copied["status"])
+	assert.Contains(t, copied["input_history"], "hidden question", "the offloaded input is in the copy")
+}
+
+// TestHybridRoutes_ExcludedCopyAfterUploadFinishesMidUpdate checks an update
+// whose row was read while the hidden create's upload was still queued, and
+// whose copy is queued after that upload has finished: the row it read is
+// stale, and the copy must still carry the offloaded input.
+func TestHybridRoutes_ExcludedCopyAfterUploadFinishesMidUpdate(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	inner := &batchUpdateHookStore{LogStore: sqlite}
+	primary := &putHookObjectStore{InMemoryObjectStore: objectstore.NewInMemoryObjectStore()}
+	hybrid, chat := excludedChatHybridOver(inner, primary)
+	release := make(chan struct{})
+	var held atomic.Bool
+	primary.beforePut = func() {
+		if held.CompareAndSwap(false, true) {
+			<-release
+		}
+	}
+
+	at := time.Now().UTC()
+	saved := chatEntry("mid-update", at, "processing", "hidden question")
+	saved.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, saved))
+	require.Eventually(t, held.Load, 5*time.Second, 5*time.Millisecond, "the create's upload is in flight")
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "mid-update", OutputMessageParsed: assistantMessage("first answer")}}))
+
+	// The second update has read its row. Everything queued for the log now
+	// finishes before the update decides how to build its copy.
+	var drained bool
+	inner.before = func() {
+		close(release)
+		deadline := time.Now().Add(5 * time.Second)
+		for hybrid.pendingBytes.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		drained = hybrid.pendingBytes.Load() == 0
+	}
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "mid-update", Status: "success", OutputMessageParsed: assistantMessage("final answer")}}))
+	require.True(t, drained, "earlier uploads finished inside the update")
+	require.NoError(t, hybrid.Close(ctx))
+
+	copied := routeCopy(t, chat, "chat", at, "mid-update", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "final answer")
+	assert.Equal(t, "success", copied["status"])
+	assert.Contains(t, copied["input_history"], "hidden question", "the offloaded input is in the copy")
+}
+
+// TestHybridRoutes_ExcludedRowOffloadedEarlierKeepsFullHistory checks a row
+// offloaded before its request type was excluded: the DB row holds only the
+// last user message, so the copy takes the full history from the stored
+// object, unless the update itself sets a new history.
+func TestHybridRoutes_ExcludedRowOffloadedEarlierKeepsFullHistory(t *testing.T) {
+	multiTurn := func(id string, at time.Time) *Log {
+		entry := chatEntry(id, at, "processing", "second question")
+		entry.InputHistoryParsed = []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("first question")}},
+			*assistantMessage("first reply"),
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("second question")}},
+		}
+		return entry
+	}
+	setup := func(t *testing.T, id string, at time.Time) (*HybridLogStore, *objectstore.InMemoryObjectStore) {
+		hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+			"chat": {RequestTypes: []string{"chat.completion"}},
+		})
+		require.NoError(t, hybrid.Create(context.Background(), multiTurn(id, at)))
+		waitForOffload(t, inner, id)
+		row, err := inner.FindByID(context.Background(), id)
+		require.NoError(t, err)
+		require.NotContains(t, row.InputHistory, "first question", "the DB row keeps only the last user message")
+		// The request type becomes DB-resident; the row above was already offloaded.
+		hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+		return hybrid, stores["chat"]
+	}
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	t.Run("an update without history keeps the object's", func(t *testing.T) {
+		hybrid, chat := setup(t, "kept-history", at)
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "kept-history", Status: "success", OutputMessageParsed: assistantMessage("the answer")}}))
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, chat, "chat", at, "kept-history", func(map[string]string) bool { return true })
+		assert.Contains(t, copied["output_message"], "the answer")
+		assert.Equal(t, "success", copied["status"])
+		assert.Contains(t, copied["input_history"], "first question", "earlier turns come from the stored object")
+		assert.Contains(t, copied["input_history"], "second question")
+	})
+	t.Run("a history set by the update wins", func(t *testing.T) {
+		hybrid, chat := setup(t, "new-history", at)
+		update := chatEntry("new-history", at, "success", "replaced question")
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "new-history", Status: "success", InputHistoryParsed: update.InputHistoryParsed}}))
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, chat, "chat", at, "new-history", func(map[string]string) bool { return true })
+		assert.Contains(t, copied["input_history"], "replaced question")
+		assert.NotContains(t, copied["input_history"], "first question")
+	})
+}
+
+// TestHybridRoutes_ExcludedCopyViaObjectCountsSerializeFailure checks that a
+// row whose copy cannot be serialized is counted as dropped, not lost silently.
+func TestHybridRoutes_ExcludedCopyViaObjectCountsSerializeFailure(t *testing.T) {
+	hybrid, _, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	row := chatEntry("unserializable", at, "success", "q")
+	row.ParamsParsed = map[string]any{"bad": make(chan int)}
+	before := hybrid.droppedUploads.Load()
+	hybrid.mirrorDBRowWithObject(row, row)
+	assert.Equal(t, before+1, hybrid.droppedUploads.Load(), "the lost copy is counted")
+	hybrid.Close(ctx)
+	assert.Zero(t, chat.Len(), "nothing is copied")
+}
+
+// TestHybridRoutes_ExcludedRepeatedIDInBatchCopiesFirst checks that an
+// excluded id repeated in one batch, which the store inserts once, is copied
+// once.
+func TestHybridRoutes_ExcludedRepeatedIDInBatchCopiesFirst(t *testing.T) {
+	hybrid, _, chat := excludedChatRoutes(t)
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{
+		chatEntry("twice", at, "processing", "saved question"),
+		chatEntry("twice", at, "processing", "ignored question"),
+	}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, chat, "chat", at, "twice", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "saved question")
+	assert.NotContains(t, copied["input_history"], "ignored question", "the entry the store ignored is not copied")
+}
+
+// TestHybridRoutes_ExcludedIgnoredCreateKeepsCopy checks that a retried insert
+// of an excluded request type, which the store ignores because the log
+// already exists, does not replace the copy of the saved log.
+func TestHybridRoutes_ExcludedIgnoredCreateKeepsCopy(t *testing.T) {
+	for name, create := range map[string]func(*HybridLogStore, *Log) error{
+		"single": func(h *HybridLogStore, l *Log) error { return h.CreateIfNotExists(context.Background(), l) },
+		"batch": func(h *HybridLogStore, l *Log) error {
+			return h.BatchCreateIfNotExists(context.Background(), []*Log{l})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hybrid, _, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+				"chat": {RequestTypes: []string{"chat.completion"}},
+			})
+			hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+			ctx := context.Background()
+			at := time.Now().UTC()
+
+			require.NoError(t, create(hybrid, chatEntry("excluded-dup", at, "processing", "q")))
+			output := "the answer"
+			require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+				ID: "excluded-dup", Status: "success",
+				OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+			}}))
+			routeCopy(t, stores["chat"], "chat", at, "excluded-dup", func(p map[string]string) bool { return p["status"] == "success" })
+
+			require.NoError(t, create(hybrid, chatEntry("excluded-dup", at, "processing", "q")))
+			hybrid.Close(ctx)
+
+			copied := routeCopy(t, stores["chat"], "chat", at, "excluded-dup", func(map[string]string) bool { return true })
+			assert.Equal(t, "success", copied["status"], "the ignored retry did not replace the copy")
+			assert.Contains(t, copied["output_message"], "the answer")
+		})
+	}
+}
+
+// TestHybridRoutes_ExcludedSerializedUpdateIsMirrored checks that an update
+// of an excluded row given only serialized columns is what routes match and
+// copy, not the parsed values the saved row was read with.
+func TestHybridRoutes_ExcludedSerializedUpdateIsMirrored(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat":     {RequestTypes: []string{"chat.completion"}},
+		"new-rule": {GuardrailRules: []string{"new-rule"}},
+	})
+	hybrid.excludedRequestTypes = map[string]struct{}{"chat.completion": {}}
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	first := chatEntry("serialized", at, "success", "q")
+	old := "old answer"
+	first.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &old}}
+	first.GuardrailDebugParsed = &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{
+		{Phase: "output", RuleName: "old-rule", GuardrailProvider: "azure", Action: schemas.GuardrailDetectionActionDetect},
+	}}
+	require.NoError(t, hybrid.Create(ctx, first))
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "serialized", Status: "success",
+		OutputMessage:  `{"role":"assistant","content":"new answer"}`,
+		GuardrailDebug: `{"detections":[{"phase":"output","rule_name":"new-rule","guardrail_provider":"azure","action":"detect"}]}`,
+	}}))
+	row, err := inner.FindByID(ctx, "serialized")
+	require.NoError(t, err)
+	require.Contains(t, row.OutputMessage, "new answer", "the DB saves the serialized update")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "serialized", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "new answer", "the copy holds the saved answer")
+	assert.Contains(t, copied["guardrail_debug"], "new-rule")
+	assert.Equal(t, 1, stores["new-rule"].Len(), "routes match the saved guardrail entry")
+}

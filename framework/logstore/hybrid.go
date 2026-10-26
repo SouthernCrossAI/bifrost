@@ -603,8 +603,9 @@ func (h *HybridLogStore) mirrorUpload(work *uploadWork) {
 	h.mirror.enqueue(routes, &candidate, full)
 }
 
-// mirrorDBRow hands a row whose DB write is the complete log, because nothing
-// in it was offloaded, to the routes it matches. The row alone is the copy.
+// mirrorDBRow hands a row whose DB write is the complete log, because its
+// request type is excluded from offload or nothing in it was offloadable, to
+// the routes it matches. The row alone is the copy.
 func (h *HybridLogStore) mirrorDBRow(row *Log) {
 	routes := h.mirror.matching(row)
 	if len(routes) == 0 {
@@ -1149,7 +1150,11 @@ func (h *HybridLogStore) skipsOffload(entry *Log) bool {
 
 func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 	if h.skipsOffload(entry) {
-		return h.inner.Create(ctx, entry)
+		if err := h.inner.Create(ctx, entry); err != nil {
+			return err
+		}
+		h.mirrorDBRow(entry)
+		return nil
 	}
 	if err := entry.SerializeFields(); err != nil {
 		return fmt.Errorf("logstore: serialize before extract: %w", err)
@@ -1173,7 +1178,14 @@ func (h *HybridLogStore) Create(ctx context.Context, entry *Log) error {
 // Same payload-stripping and shallow-copy semantics as Create.
 func (h *HybridLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 	if h.skipsOffload(entry) {
-		return h.inner.CreateIfNotExists(ctx, entry)
+		existing := h.existingRouteMatches(ctx, []*Log{entry})
+		if err := h.inner.CreateIfNotExists(ctx, entry); err != nil {
+			return err
+		}
+		if _, ignored := existing[entry.ID]; !ignored {
+			h.mirrorDBRow(entry)
+		}
+		return nil
 	}
 	if err := entry.SerializeFields(); err != nil {
 		return fmt.Errorf("logstore: serialize before extract: %w", err)
@@ -1213,6 +1225,7 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 		entry     *Log
 	}
 	var uploads []pendingUpload
+	var dbOnly []*Log // excluded rows, written whole to the DB; mirrored directly
 
 	dbEntries := make([]*Log, 0, len(entries))
 	origEntries := make([]*Log, 0, len(entries))
@@ -1223,6 +1236,7 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 		if h.skipsOffload(entry) {
 			dbEntries = append(dbEntries, entry)
 			origEntries = append(origEntries, entry)
+			dbOnly = append(dbOnly, entry)
 			continue
 		}
 		if err := entry.SerializeFields(); err != nil {
@@ -1268,6 +1282,14 @@ func (h *HybridLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*
 			u.dbEntry = nil
 		}
 		h.enqueueUpload(u.logID, u.timestamp, u.payload, u.tags, u.dbEntry, u.entry)
+	}
+	for _, entry := range dbOnly {
+		_, ignored := existing[entry.ID]
+		_, repeated := offered[entry.ID]
+		offered[entry.ID] = struct{}{}
+		if !ignored && !repeated {
+			h.mirrorDBRow(entry)
+		}
 	}
 	return nil
 }
@@ -1910,6 +1932,10 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 	}
 	uploadsByID := make(map[string]*pendingUpload)
 	var uploadOrder []string
+	// Excluded rows, as the batch leaves them, for the routes to match; only
+	// built when routes are configured.
+	dbOnlyByID := make(map[string]*Log)
+	var dbOnlyOrder []string
 	rowsByID := make(map[string]*Log)
 	dbEntries := make([]*Log, 0, len(entries))
 	for _, entry := range entries {
@@ -1937,6 +1963,35 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		hidden := entry.ContentHidden
 		if _, excluded := h.excludedRequestTypes[row.Object]; excluded && !hidden {
 			dbEntries = append(dbEntries, entry)
+			if h.mirror != nil {
+				merged := dbOnlyByID[entry.ID]
+				if merged == nil {
+					// Start from the row as the batch has left it so far: a hidden
+					// update earlier in the batch is already applied to its tag row.
+					base := row
+					if pending := uploadsByID[entry.ID]; pending != nil {
+						base = pending.tagRow
+					}
+					// The row was read with its columns parsed; drop them so an
+					// update that sets only a serialized column is not reverted when
+					// the copy is serialized.
+					copied := *base
+					clearParsedForCopy(&copied)
+					merged = &copied
+					dbOnlyByID[entry.ID] = merged
+					dbOnlyOrder = append(dbOnlyOrder, entry.ID)
+				}
+				update := *entry
+				if err := update.SerializeFields(); err != nil {
+					h.logger.Warn("objectstore mirror: failed to serialize update for log %s: %v", entry.ID, err)
+				}
+				// Serialized columns are the only source from here on: a parsed
+				// value kept on the merged row would be serialized over a later
+				// update that sets only the column.
+				clearParsedForCopy(&update)
+				overlayNonZeroFields(merged, &update)
+				merged.ContentHidden = false
+			}
 			continue
 		}
 		if err := entry.SerializeFields(); err != nil {
@@ -1988,6 +2043,13 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		// key, routing rule and stream flag only arrive with the completion.
 		overlayNonZeroFields(upload.tagRow, entry)
 		clearParsedPayload(upload.tagRow)
+		// An excluded row with a visible update in this batch has one row for its
+		// route copy: every entry is applied to it in batch order, this one too.
+		if merged := dbOnlyByID[entry.ID]; merged != nil {
+			overlayNonZeroFields(merged, entry)
+			clearParsedForCopy(merged)
+			merged.ContentHidden = hidden
+		}
 		dbEntries = append(dbEntries, &dbEntry)
 	}
 	if len(dbEntries) == 0 {
@@ -1998,14 +2060,21 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 	}
 	for _, id := range uploadOrder {
 		u := uploadsByID[id]
+		// An excluded row with a visible update gets its one copy from the merged
+		// row, queued after this upload; the upload itself copies nothing.
+		_, copiedLater := dbOnlyByID[id]
 		// Nothing new to offload, but the update can still make the log match a
 		// route: copy the stored object merged with the row, without a Put.
 		mirrorOnly := false
 		if isPayloadEmpty(u.payload) {
-			if h.mirror == nil || (!u.tagRow.ContentHidden && len(h.mirror.matching(u.tagRow)) == 0) {
+			if copiedLater || h.mirror == nil || (!u.tagRow.ContentHidden && len(h.mirror.matching(u.tagRow)) == 0) {
 				continue
 			}
 			mirrorOnly = true
+		}
+		routeRow := h.routeRow(u.tagRow)
+		if copiedLater {
+			routeRow = nil
 		}
 		data, err := sonic.Marshal(u.payload)
 		if err != nil {
@@ -2020,11 +2089,78 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 			kind:       uploadKindLogMerge,
 			payload:    data,
 			tags:       BuildTags(u.tagRow),
-			routeRow:   h.routeRow(u.tagRow),
+			routeRow:   routeRow,
 			mirrorOnly: mirrorOnly,
 		})
 	}
+	// Every excluded row's copy goes through its id's upload shard, after the
+	// uploads above and after any still queued from an earlier call, and reads
+	// the stored object there. Whether the row has content in an object is not
+	// decided from the row read above: an upload can finish, and its has_object
+	// flip can land, at any point after that read. A row with no object is
+	// copied as it is.
+	for _, id := range dbOnlyOrder {
+		h.mirrorDBRowWithObject(dbOnlyByID[id], rowsByID[id])
+	}
 	return nil
+}
+
+// mirrorDBRowWithObject hands an updated excluded row to the routes. Part of
+// its content may be in a stored object: the row was saved hidden, so
+// offloaded, before an update made it visible. The row's fields are laid over
+// the stored object, if there is one, and the result is copied; the object
+// itself is not rewritten. saved is the
+// row as the database held it before the batch. A copy that cannot be built
+// is counted in droppedUploads.
+func (h *HybridLogStore) mirrorDBRowWithObject(row, saved *Log) {
+	full := *row
+	if err := full.SerializeFields(); err != nil {
+		h.logger.Warn("objectstore mirror: failed to serialize log %s: %v", row.ID, err)
+		h.droppedUploads.Add(1)
+		return
+	}
+	payload := ExtractPayload(&full)
+	// A row offloaded before its request type was excluded keeps only the last
+	// user message; its object holds the full history. The row's history is
+	// laid over the object only when this batch set it.
+	if saved != nil && saved.HasObject && !saved.ContentHidden {
+		if full.InputHistory == saved.InputHistory {
+			delete(payload, "input_history")
+		}
+		if full.ResponsesInputHistory == saved.ResponsesInputHistory {
+			delete(payload, "responses_input_history")
+		}
+	}
+	for k, v := range payload {
+		if v == "" {
+			delete(payload, k)
+		}
+	}
+	data, err := sonic.Marshal(payload)
+	if err != nil {
+		h.logger.Warn("objectstore mirror: failed to marshal payload for log %s: %v", row.ID, err)
+		h.droppedUploads.Add(1)
+		return
+	}
+	h.submitUpload(&uploadWork{
+		logID:      full.ID,
+		timestamp:  full.Timestamp,
+		key:        h.logKey(full.Timestamp, full.ID),
+		kind:       uploadKindLogMerge,
+		payload:    data,
+		tags:       BuildTags(&full),
+		routeRow:   &full,
+		mirrorOnly: true,
+	})
+}
+
+// clearParsedForCopy clears every parsed field SerializeFields would write
+// over its column, so a row copy built for routes takes its serialized
+// columns as the only source. Metadata is not a payload field, so
+// clearParsedPayload leaves its parsed map in place.
+func clearParsedForCopy(l *Log) {
+	clearParsedPayload(l)
+	l.MetadataParsed = nil
 }
 
 // overlayNonZeroFields copies every non-zero field of src onto dst, the same
