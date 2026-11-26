@@ -41,6 +41,7 @@ type endpoint struct {
 	hasJobs            bool  // a route starts an async job, so replies are checked for status checks
 	jobOrder           []int // the job routes, most specific poll template first, ranked once here
 	hasDisabled        bool  // a route is disabled, so a rewrite (even adding or removing a header) can reach it
+	hasFold            bool  // a route's path has upper case, so access also compares paths without case
 }
 
 // newEndpoint validates cfg and compiles it. proxy is the effective proxy (the endpoint's own, or
@@ -88,8 +89,8 @@ func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoin
 	return e, nil
 }
 
-// indexRoutes notes the job routes, ranked once so a status check only walks the order, and whether
-// any route is disabled.
+// indexRoutes notes the job routes, ranked once so a status check only walks the order, whether
+// any route is disabled, and the routes access also checks without case.
 func (e *endpoint) indexRoutes() {
 	for i := range e.routes {
 		if e.routes[i].job != nil {
@@ -98,6 +99,9 @@ func (e *endpoint) indexRoutes() {
 		}
 		if e.routes[i].disabled {
 			e.hasDisabled = true
+		}
+		if e.routes[i].foldGlob != nil {
+			e.hasFold = true
 		}
 	}
 	slices.SortStableFunc(e.jobOrder, func(a, b int) int {
@@ -119,6 +123,7 @@ type plan struct {
 	statusJobID   string
 	statusMatches []schemas.RelayJobMatch // the started jobs' routes whose templates the status check matched
 	statusKey     string                  // the candidate set the job lookup ran on
+	shadowIDs     []string                // routes a variant of the path matches instead; see BifrostRelayRequest.ShadowRouteIDs
 }
 
 // readsReplyBody reports whether a billable call reads something from its reply's body: a priced
@@ -165,6 +170,7 @@ func (e *endpoint) plan(method, path string, headers map[string]string) plan {
 		p.usage, p.billing, p.body = route.usage, route.billable, route.bodyOverrides
 		p.index = route.configIndex
 	}
+	p.shadowIDs = e.shadowRouteIDs(method, path, headers, route)
 	p.stream = e.streamMode(route, path)
 	return p
 }

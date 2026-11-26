@@ -2,6 +2,7 @@ package jobaccounting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/assert"
@@ -1164,4 +1166,47 @@ func TestRelayRoutesSharingAStatusCheckBillTheirOwnPrice(t *testing.T) {
 		require.NotNil(t, row.Cost, upstreamID)
 		assert.InDelta(t, 10*price, *row.Cost, 1e-12, upstreamID)
 	}
+}
+
+// startRouteStore reads jobs from a fake store, answering ErrNotFound for a missing row as the config
+// store does, and failing reads of failID.
+type startRouteStore struct {
+	*fakeAccountingStore
+	failID string
+}
+
+// GetProviderJob returns the stored job, ErrNotFound when there is none, or an error for failID.
+func (s *startRouteStore) GetProviderJob(_ context.Context, jobID string) (*cstables.TableProviderJob, error) {
+	if jobID == s.failID {
+		return nil, errors.New("connection reset")
+	}
+	job, ok := s.jobs[jobID]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	return job, nil
+}
+
+// TestRelayJobStartRouteReturnsAFailedLaterRead checks the newest generation's start route wins, and a
+// later generation that fails to read is an error rather than a fallback to an older job's route.
+func TestRelayJobStartRouteReturnsAFailedLaterRead(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeAccountingStore()
+	for gen, routeID := range map[int]string{1: "route-a", 2: "route-b"} {
+		job := seedRelayJobGeneration(t, fake, gen)
+		snap, err := relay.ParseJobSnapshot(*job.Params)
+		require.NoError(t, err)
+		snap.RouteID = routeID
+		params, err := sonic.MarshalString(snap)
+		require.NoError(t, err)
+		job.Params = &params
+	}
+	store := &startRouteStore{fakeAccountingStore: fake}
+	routeID, err := RelayJobStartRoute(ctx, store, "textract", "", "j-1")
+	require.NoError(t, err)
+	assert.Equal(t, "route-b", routeID, "the newest generation decides")
+
+	store.failID, _ = RelayJobRowID("textract", "", "j-1", 2)
+	_, err = RelayJobStartRoute(ctx, store, "textract", "", "j-1")
+	assert.Error(t, err, "a failed read of generation 2 must not fall back to generation 1's route")
 }

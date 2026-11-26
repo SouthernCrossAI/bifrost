@@ -13,6 +13,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
@@ -190,6 +191,36 @@ func HasRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstr
 		return false, err
 	}
 	return job != nil, nil
+}
+
+// RelayJobStartRoute returns the ID of the route that started the newest job recorded for an
+// upstream id, "" when there is none or its row predates recording the start route. Only a missing
+// row ends the walk; any other store error is returned, since stopping early would answer with an
+// older job's start route.
+func RelayJobStartRoute(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (string, error) {
+	if store == nil {
+		return "", nil
+	}
+	var newest *cstables.TableProviderJob
+	for gen := 1; gen <= MaxRelayJobGenerations; gen++ {
+		id, _ := RelayJobRowID(relayName, routeKey, upstreamID, gen)
+		job, err := store.GetProviderJob(ctx, id)
+		if errors.Is(err, configstore.ErrNotFound) || (err == nil && job == nil) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		newest = job
+	}
+	if newest == nil || newest.Params == nil {
+		return "", nil
+	}
+	snap, err := relay.ParseJobSnapshot(*newest.Params)
+	if err != nil {
+		return "", err
+	}
+	return snap.RouteID, nil
 }
 
 // openRelayJob is the open job row for an upstream id: the generation a start recorded and no
