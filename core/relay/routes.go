@@ -261,8 +261,12 @@ func tidyPath(requestPath string) string {
 }
 
 // pathVariants are the forms of a request path an upstream may serve as the same resource: tidied
-// slashes, ;params dropped from each segment, and lower case.
+// slashes, ;params dropped from each segment, and lower case. A path none of them changes has no
+// variants, so ordinary requests allocate nothing here.
 func pathVariants(requestPath string) []string {
+	if !strings.Contains(requestPath, ";") && strings.ToLower(requestPath) == requestPath && tidyPath(requestPath) == requestPath {
+		return nil
+	}
 	stripped := stripSegmentParams(requestPath)
 	out := []string{tidyPath(requestPath), stripped, tidyPath(stripped)}
 	for _, v := range slices.Clone(out) {
