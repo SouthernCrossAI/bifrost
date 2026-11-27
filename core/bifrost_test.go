@@ -11062,3 +11062,84 @@ func TestChatToolImages(t *testing.T) {
 		}
 	}
 }
+
+// kindsPlugin has every LLM and MCP hook method and declares the kinds it is given.
+type kindsPlugin struct {
+	name     string
+	kinds    []schemas.PluginType
+	cleanups *atomic.Int32
+}
+
+func (p *kindsPlugin) GetName() string { return p.name }
+func (p *kindsPlugin) Cleanup() error {
+	p.cleanups.Add(1)
+	return nil
+}
+func (p *kindsPlugin) DeclaresPluginType(t schemas.PluginType) bool {
+	return slices.Contains(p.kinds, t)
+}
+func (p *kindsPlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *kindsPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *kindsPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+func (p *kindsPlugin) PreMCPHook(_ *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *kindsPlugin) PostMCPHook(_ *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
+
+func TestReloadPluginLeavesPipelinesTheNewInstanceDeclines(t *testing.T) {
+	bifrost := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	bifrost.llmPlugins.Store(&[]schemas.LLMPlugin{})
+	bifrost.mcpPlugins.Store(&[]schemas.MCPPlugin{})
+	bifrost.a2aPlugins.Store(&[]schemas.A2APlugin{})
+	bifrost.relayPlugins.Store(&[]schemas.RelayPlugin{})
+	names := func(plugins []schemas.LLMPlugin) []string {
+		out := []string{}
+		for _, p := range plugins {
+			out = append(out, p.GetName())
+		}
+		return out
+	}
+
+	var oldCleanups, newCleanups atomic.Int32
+	both := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP}
+	old := &kindsPlugin{name: "scripted", kinds: both, cleanups: &oldCleanups}
+	if err := bifrost.ReloadPlugin(old, both); err != nil {
+		t.Fatalf("ReloadPlugin(old): %v", err)
+	}
+	if got := names(*bifrost.llmPlugins.Load()); !slices.Equal(got, []string{"scripted"}) {
+		t.Fatalf("LLM pipeline after first load = %v", got)
+	}
+
+	// The edited instance keeps only its MCP hooks.
+	mcpOnly := []schemas.PluginType{schemas.PluginTypeMCP}
+	replacement := &kindsPlugin{name: "scripted", kinds: mcpOnly, cleanups: &newCleanups}
+	if err := bifrost.ReloadPlugin(replacement, mcpOnly); err != nil {
+		t.Fatalf("ReloadPlugin(replacement): %v", err)
+	}
+	if got := names(*bifrost.llmPlugins.Load()); len(got) != 0 {
+		t.Fatalf("the replaced instance is still in the LLM pipeline: %v", got)
+	}
+	mcp := *bifrost.mcpPlugins.Load()
+	if len(mcp) != 1 || mcp[0] != schemas.MCPPlugin(replacement) {
+		t.Fatalf("MCP pipeline = %v, want only the replacement", mcp)
+	}
+	if oldCleanups.Load() == 0 {
+		t.Error("the replaced instance was never cleaned up")
+	}
+	if newCleanups.Load() != 0 {
+		t.Error("the live instance was cleaned up")
+	}
+
+	// Asking for a kind the plugin declines is refused rather than registering a no-op.
+	if err := bifrost.ReloadPlugin(replacement, both); err == nil {
+		t.Error("ReloadPlugin registered a plugin for a kind it declines")
+	}
+}

@@ -2674,6 +2674,8 @@ func (s *BifrostHTTPServer) updatePluginErrorStatus(name, step string, originalE
 
 // SyncLoadedPlugin syncs a loaded plugin to the Bifrost client and updates the plugin status
 func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, plugin schemas.BasePlugin, placement *schemas.PluginPlacement, order *int) error {
+	// The instance being replaced, if any: its hook kinds may differ from the new one's.
+	previous, _ := s.Config.FindPluginByName(plugin.GetName())
 	// 2. Register (replaces old version atomically)
 	if err := s.Config.ReloadPlugin(plugin); err != nil {
 		return s.updatePluginErrorStatus(plugin.GetName(), "registering", err)
@@ -2687,8 +2689,12 @@ func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, p
 	}
 	// 3b. Sync plugin execution order from config to core
 	s.Client.ReorderPlugins(s.Config.GetPluginOrder())
+	// 3c. Core cleaned up the replaced instance if one of its pipelines held it.
+	if previous != nil && previous != plugin {
+		cleanupOutsideCore(previous)
+	}
 	// 4. Special handling for observability plugins
-	if _, ok := plugin.(schemas.ObservabilityPlugin); ok {
+	if touchesObservability(previous, plugin) {
 		s.reloadObservabilityPlugins()
 	}
 	// 4b. Batch accounting is wired at bootstrap against the live logging and
@@ -2703,6 +2709,20 @@ func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, p
 	s.Config.UpdatePluginOverallStatus(plugin.GetName(), name, schemas.PluginStatusActive,
 		[]string{fmt.Sprintf("plugin %s reloaded successfully", name)}, InferPluginTypes(plugin))
 	return nil
+}
+
+// touchesObservability reports whether swapping previous (nil when there was none) for plugin
+// changes the tracer's observability plugins: the new instance is one, or the one it replaces
+// was and must be dropped.
+func touchesObservability(previous, plugin schemas.BasePlugin) bool {
+	if _, ok := schemas.AsObservabilityPlugin(plugin); ok {
+		return true
+	}
+	if previous == nil {
+		return false
+	}
+	_, ok := schemas.AsObservabilityPlugin(previous)
+	return ok
 }
 
 // PluginInitContext returns the context to hand to a plugin constructor. A plugin outlives
@@ -2890,7 +2910,7 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 	var err error
 	var plugin schemas.BasePlugin
 	if plugin, err = s.Config.FindPluginByName(name); err == nil {
-		_, isObservability = plugin.(schemas.ObservabilityPlugin)
+		_, isObservability = schemas.AsObservabilityPlugin(plugin)
 	}
 
 	// 1. Unregister from config
@@ -2902,6 +2922,8 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 	if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
 		logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
 	}
+	// 2b. Core cleaned the plugin up if one of its pipelines held it.
+	cleanupOutsideCore(plugin)
 
 	// 2a. Routing's captured request vectors have no owner without it. After
 	// the client removal, whose Cleanup has drained the capture writer, so no
@@ -4322,6 +4344,7 @@ func (s *BifrostHTTPServer) Start() error {
 			logger.Info("shutting down bifrost client...")
 			s.Client.Shutdown()
 			logger.Info("bifrost client shutdown completed")
+			s.cleanupPluginsOutsideCore()
 			logger.Info("cleaning up storage engines...")
 			// Cleanup server-specific components
 			if s.LogsCleaner != nil {

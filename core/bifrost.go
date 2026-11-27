@@ -3983,7 +3983,7 @@ func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []sc
 	for _, pluginType := range pluginTypes {
 		switch pluginType {
 		case schemas.PluginTypeLLM:
-			llmPlugin, ok := plugin.(schemas.LLMPlugin)
+			llmPlugin, ok := schemas.AsLLMPlugin(plugin)
 			if !ok {
 				return fmt.Errorf("plugin %s is not an LLMPlugin", plugin.GetName())
 			}
@@ -3992,7 +3992,7 @@ func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []sc
 				return err
 			}
 		case schemas.PluginTypeMCP:
-			mcpPlugin, ok := plugin.(schemas.MCPPlugin)
+			mcpPlugin, ok := schemas.AsMCPPlugin(plugin)
 			if !ok {
 				return fmt.Errorf("plugin %s is not an MCPPlugin", plugin.GetName())
 			}
@@ -4001,7 +4001,7 @@ func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []sc
 				return err
 			}
 		case schemas.PluginTypeA2A:
-			a2aPlugin, ok := plugin.(schemas.A2APlugin)
+			a2aPlugin, ok := schemas.AsA2APlugin(plugin)
 			if !ok {
 				return fmt.Errorf("plugin %s is not an A2APlugin", plugin.GetName())
 			}
@@ -4010,7 +4010,7 @@ func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []sc
 				return err
 			}
 		case schemas.PluginTypeRelay:
-			relaysPlugin, ok := plugin.(schemas.RelayPlugin)
+			relaysPlugin, ok := schemas.AsRelayPlugin(plugin)
 			if !ok {
 				return fmt.Errorf("plugin %s is not a RelayPlugin", plugin.GetName())
 			}
@@ -4020,8 +4020,20 @@ func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []sc
 			}
 		}
 	}
-	return nil
+	// A new instance can have fewer hook kinds than the one it replaces, as a scripted plugin
+	// edited to drop its LLM hooks does. Take the old instance out of every pipeline the new
+	// one no longer belongs to; for a kind the plugin never had this finds nothing.
+	var dropped []schemas.PluginType
+	for _, kind := range pipelinePluginTypes {
+		if !slices.Contains(pluginTypes, kind) {
+			dropped = append(dropped, kind)
+		}
+	}
+	return bifrost.RemovePlugin(plugin.GetName(), dropped)
 }
+
+// pipelinePluginTypes are the plugin kinds core keeps a pipeline for.
+var pipelinePluginTypes = []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP, schemas.PluginTypeA2A, schemas.PluginTypeRelay}
 
 // reloadLLMPlugin reloads an LLM plugin with new instance
 func (bifrost *Bifrost) reloadLLMPlugin(plugin schemas.LLMPlugin) error {
@@ -10691,7 +10703,7 @@ func (p *PluginPipeline) RunMCPPreConnectionHooks(ctx *schemas.BifrostContext, r
 		shortCircuit = nil
 		err = nil
 
-		if cp, ok := plugin.(schemas.MCPConnectionPlugin); ok {
+		if cp, ok := schemas.AsMCPConnectionPlugin(plugin); ok {
 			req, shortCircuit, err = cp.PreMCPConnectionHook(pluginCtx, req)
 		} else {
 			// Plugin only implements MCPPlugin — Connect is invisible to it.
@@ -10751,7 +10763,7 @@ func (p *PluginPipeline) RunMCPPostConnectionHooks(ctx *schemas.BifrostContext, 
 		pluginCtx := ctx.WithPluginScope(&pluginName)
 		err = nil
 
-		cp, ok := plugin.(schemas.MCPConnectionPlugin)
+		cp, ok := schemas.AsMCPConnectionPlugin(plugin)
 		if !ok {
 			pluginCtx.ReleasePluginScope()
 			p.tracer.EndSpan(handle, schemas.SpanStatusOk, "skipped (not MCPConnectionPlugin)")
