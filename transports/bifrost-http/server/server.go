@@ -85,6 +85,7 @@ type ServerCallbacks interface {
 	handlers.RelayManager
 	// Plugins callbacks
 	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
+	ReloadPluginFromSource(ctx context.Context, name string, source *schemas.PluginSource, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
 	RemovePlugin(ctx context.Context, name string) error
 	GetPluginStatus(ctx context.Context) map[string]schemas.PluginStatus
 	GetLoadedPluginNames() []string
@@ -2740,6 +2741,16 @@ func (s *BifrostHTTPServer) PluginInitContext() context.Context {
 // The plugin is checked for LLM and MCP interfaces independently and registered
 // to the appropriate arrays based on which interfaces it implements.
 func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error {
+	var source *schemas.PluginSource
+	if path != nil {
+		source = &schemas.PluginSource{Path: path}
+	}
+	return s.ReloadPluginFromSource(ctx, name, source, pluginConfig, placement, order)
+}
+
+// ReloadPluginFromSource is ReloadPlugin for any custom plugin source, a Go .so or a Starlark
+// script; a nil source reloads a built-in plugin.
+func (s *BifrostHTTPServer) ReloadPluginFromSource(ctx context.Context, name string, source *schemas.PluginSource, pluginConfig any, placement *schemas.PluginPlacement, order *int) error {
 	logger.Debug("reloading plugin %s", name)
 	// 0. A semantic_cache config gets the same validation config.json does, here rather than when
 	// it is saved: the plugins API loads a plugin only when it is enabled, so a cache that no
@@ -2752,7 +2763,7 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, path 
 	// 1. Instantiate new version. When it fails, the running instance (if any)
 	// is left in place, so the status keeps describing that instance; only a
 	// plugin with nothing running is marked as errored.
-	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, path, pluginConfig, s.Config)
+	plugin, err := InstantiatePluginFromSource(s.PluginInitContext(), name, source, pluginConfig, s.Config)
 	if err != nil {
 		if s.Config.IsPluginLoaded(name) {
 			logger.Warn("plugin %s failed to load with its new config, the running instance stays in place: %v", name, err)
@@ -3813,6 +3824,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		}
 	}
 	s.Config.PluginLoader = dynamicPlugins.NewSharedObjectPluginLoader(pluginDownloadAllowlist, dynamicPlugins.WithHTTPClientFactory(s.HTTPClientFactory))
+	// Starlark scripts from a URL go through the same SSRF policy and URL allowlist as .so downloads.
+	s.Config.StarlarkLoader = dynamicPlugins.NewStarlarkPluginLoader(dynamicPlugins.NewProxiedPluginDownloadClient(pluginDownloadAllowlist, s.HTTPClientFactory))
 	// Initialize log retention cleaner if log store is configured
 	if s.Config.LogsStore != nil {
 		// If log retention days remains 0, then we wont be initializing the log retention cleaner
