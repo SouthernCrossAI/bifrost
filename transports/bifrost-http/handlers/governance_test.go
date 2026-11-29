@@ -202,7 +202,7 @@ func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id s
 func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
+func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error {
 	return nil
 }
 func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
@@ -215,7 +215,7 @@ func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Cont
 func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
+func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error {
 	return nil
 }
 func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
@@ -228,7 +228,7 @@ func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids
 func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
+func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error {
 	return nil
 }
 func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
@@ -241,7 +241,7 @@ func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Cont
 func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
+func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error {
 	return nil
 }
 func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
@@ -5441,27 +5441,30 @@ func (s *expiryCleanupTestStore) GetVirtualKey(_ context.Context, id string) (*c
 	return &copied, nil
 }
 
-func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, _ ...*gorm.DB) error {
+// DeleteVirtualKey deletes the key and records it, naming no holders.
+func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, _ ...*gorm.DB) (schemas.DeleteResult, error) {
 	if _, ok := s.keys[id]; !ok {
-		return configstore.ErrNotFound
+		return schemas.DeleteResult{}, configstore.ErrNotFound
 	}
 	delete(s.keys, id)
 	s.deleted = append(s.deleted, id)
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
-func (s *expiryCleanupTestStore) DeleteExpiredVirtualKey(_ context.Context, id string, now time.Time, includeUnset bool) (*configstoreTables.TableVirtualKey, error) {
+// DeleteExpiredVirtualKey deletes and records the key when it is expired and eligible, naming no
+// holders, and returns a nil row otherwise.
+func (s *expiryCleanupTestStore) DeleteExpiredVirtualKey(_ context.Context, id string, now time.Time, includeUnset bool) (*configstoreTables.TableVirtualKey, schemas.DeleteResult, error) {
 	vk, ok := s.keys[id]
 	if !ok {
-		return nil, configstore.ErrNotFound
+		return nil, schemas.DeleteResult{}, configstore.ErrNotFound
 	}
 	if !vk.IsExpiredAt(now) || !vk.DeletesAfterExpire(includeUnset) {
-		return nil, nil
+		return nil, schemas.DeleteResult{}, nil
 	}
 	delete(s.keys, id)
 	s.deleted = append(s.deleted, id)
 	copied := *vk
-	return &copied, nil
+	return &copied, schemas.DeleteResult{}, nil
 }
 
 func (s *expiryCleanupTestStore) GetInFlightSidekiqJobByKind(_ context.Context, _ string) (*configstoreTables.TableSidekiqJob, error) {
@@ -5474,7 +5477,8 @@ type expiryCleanupTestManager struct {
 	removed []string
 }
 
-func (m *expiryCleanupTestManager) RemoveVirtualKey(_ context.Context, id string) error {
+// RemoveVirtualKey records the removed key.
+func (m *expiryCleanupTestManager) RemoveVirtualKey(_ context.Context, id string, _ schemas.DeleteResult) error {
 	m.removed = append(m.removed, id)
 	return nil
 }
@@ -6300,14 +6304,14 @@ type deleteOrderGovernanceManager struct {
 }
 
 // RemoveTeam records what reading the team's row returned.
-func (m *deleteOrderGovernanceManager) RemoveTeam(ctx context.Context, id string) error {
+func (m *deleteOrderGovernanceManager) RemoveTeam(ctx context.Context, id string, _ schemas.DeleteResult) error {
 	_, err := m.store.GetTeam(ctx, id)
 	m.readErr["team:"+id] = err
 	return nil
 }
 
 // RemoveCustomer records what reading the customer's row returned.
-func (m *deleteOrderGovernanceManager) RemoveCustomer(ctx context.Context, id string) error {
+func (m *deleteOrderGovernanceManager) RemoveCustomer(ctx context.Context, id string, _ schemas.DeleteResult) error {
 	_, err := m.store.GetCustomer(ctx, id)
 	m.readErr["customer:"+id] = err
 	return nil

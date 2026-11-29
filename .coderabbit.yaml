@@ -138,6 +138,13 @@ reviews:
           the caches bound to it are evicted, and the holders are re-read with lib.AdminRetry(). If that re-read fails the
           handler answers 500 saying the delete was saved but not reloaded. Flag a delete that reads the row before removing
           it, finds holders from memory instead of the database, or answers 200 when memory could not follow.
+        - Delete route order: delete (getting its schemas.DeleteResult), record the audit event, then one manager call with
+          the deleted ID and that result, whole or as its holders (lib.DeleteResultRefs), answering
+          handlers.SendReloadFailure for any error from it. A row already gone answers 404 with no manager call and no audit event. Flag a read of the
+          deleted row before its Remove ref, a 200 after a failed holder re-read, holders that do not come from the
+          delete's transaction (a pre-read, memory, or a separate reloadGrantingVirtualKeys call), an audit event recorded
+          after the manager call, a 404 that still changes memory, and bound cache evictions that skip the error exits
+          (defer them).
         - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
           A row a reload reads before its refresh, and a row a handler reads back after its write to answer, are read with
           retries (lib.ReadDBRowWithRetries); a failed read-back is answered through sendReadBackFailure (a row gone or

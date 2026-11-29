@@ -610,8 +610,9 @@ func MissingDependency(handler, param string) error {
 }
 
 // reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
-// never nil, the virtual keys holding a grant that a change to what they grant (an MCP client, an
-// agent, a relay, a Virtual MCP) just touched. Each id is reloaded once and empty ids are skipped.
+// never nil, the virtual keys holding a grant that a create or update of what they grant (an MCP
+// client, an agent) just touched; a delete hands its holders to its own manager call instead. Each
+// id is reloaded once and empty ids are skipped.
 // The change itself is already saved, so the reload's error is returned for the caller to answer:
 // the keys keep their previous records until it succeeds.
 func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {
@@ -635,8 +636,8 @@ func reloadGrantingVirtualKeys(ctx context.Context, governanceManager Governance
 	return governanceManager.ReloadVirtualKeys(ctx, ids)
 }
 
-// recordIDsOfKind lists the IDs of the records of one kind among refs, such as the virtual keys
-// among a delete's holders.
+// recordIDsOfKind lists the IDs of the records of one kind among refs, such as the prompts
+// a delete removed.
 func recordIDsOfKind(refs []schemas.RecordRef, kind string) []string {
 	var ids []string
 	for _, ref := range refs {

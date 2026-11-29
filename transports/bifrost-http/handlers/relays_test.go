@@ -18,7 +18,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
-	"github.com/maximhq/bifrost/framework/livestore"
 
 	"fmt"
 
@@ -52,7 +51,7 @@ func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore
 	}, &mockLogger{})
 	require.NoError(t, err)
 	manager := relay.NewManager(relayStore{store}, nil)
-	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
 	require.NoError(t, err)
 	return h, store, manager
 }
@@ -154,50 +153,45 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusNotFound, missing.Response.StatusCode())
 }
 
-// relayChangeRecorder stands in for the governance manager and records each batch of keys it was
-// asked to reload; failReloads makes every reload fail. Only ReloadVirtualKeys is implemented: the
-// embedded interface is nil, so any other call panics and shows up in the test.
-type relayChangeRecorder struct {
-	GovernanceManager
-	reloads     [][]string
-	failReloads bool
-}
-
-// ReloadVirtualKeys records the batch and fails when failReloads is set.
-func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, ids []string, opts ...livestore.RefreshOption) error {
-	r.reloads = append(r.reloads, append([]string(nil), ids...))
-	if r.failReloads {
-		return errors.New("governance store unavailable")
-	}
-	return nil
-}
-
-// A delete reloads, in one batch, every key whose grant it took away, and frees the name at once.
-func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
+// A delete frees the name at once and leaves re-reading the keys whose grants it took away to its
+// manager: the handler reloads no key of its own.
+func TestRelaysHandlerDeleteLeavesTheGrantedKeysToItsManager(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
-	recorder := &relayChangeRecorder{}
 	runtime := relay.NewManager(relayStore{store}, nil)
-	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode())
-	assert.Equal(t, [][]string{{"vk-granted"}}, recorder.reloads, "the granted key is reloaded in one batch")
 
 	ctx := pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-2"}}`, "")
 	h.create(ctx)
 	assert.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "the name is free to reuse at once")
 }
 
-// A delete whose key reload fails is saved but answered 500, as every write whose in-memory reload
-// fails is: the relay is gone and its name free, while the keys keep their previous records.
+// staleRelayDeletes deletes through the runtime and then reports that memory did not follow, as a
+// manager whose holder re-read fails after the delete committed does.
+type staleRelayDeletes struct {
+	localRelayManager
+}
+
+// DeleteRelay deletes the relay and answers a saved-but-not-loaded error with the delete's result.
+func (m staleRelayDeletes) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
+	deleted, err := m.localRelayManager.DeleteRelay(ctx, name)
+	if err != nil {
+		return deleted, err
+	}
+	return deleted, &lib.SavedNotAppliedError{Err: errors.New("governance store unavailable")}
+}
+
+// A delete whose holder re-read fails is saved but answered 500, as every write whose in-memory
+// reload fails is: the relay is gone and its name free, while the keys keep their previous records.
 func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
-	recorder := &relayChangeRecorder{failReloads: true}
 	runtime := relay.NewManager(relayStore{store}, nil)
-	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
+	h, err := NewRelaysHandler(runtime, staleRelayDeletes{localRelayManager{runtime: runtime}}, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
@@ -291,7 +285,7 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	manager := relay.NewManager(relayStore{store}, nil)
 	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{runtime: manager}}
-	h, err := NewRelaysHandler(manager, recorder, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	h, err := NewRelaysHandler(manager, recorder, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
 	require.NoError(t, err)
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
@@ -303,7 +297,7 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 
 	// A peer replays the change from the store.
 	peer := relay.NewManager(relayStore{store}, nil)
-	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
 	require.NoError(t, err)
 	require.NoError(t, store.CreateRelay(context.Background(), &schemas.RelayConfig{Name: "docs", BaseURL: "https://docs.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("k")}}, ""))
 	require.NoError(t, peerHandler.ReloadRelay(context.Background(), "docs"))
@@ -514,7 +508,7 @@ func relayLogsTestHandler(t *testing.T, hideDeleted bool) (*RelaysHandler, logst
 	t.Cleanup(func() { _ = logs.Close(context.Background()) })
 	cfg := &lib.Config{LogsStore: logs, ClientConfig: &configstore.ClientConfig{HideDeletedVirtualKeysInFilters: hideDeleted}}
 	runtime := relay.NewManager(nil, nil)
-	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, cfg, pricingOverrideTestGovernanceManager{})
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, cfg)
 	require.NoError(t, err)
 	return h, logs
 }

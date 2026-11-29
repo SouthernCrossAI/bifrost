@@ -232,7 +232,7 @@ func routingRuleFixture(id string, priority int, provider string) *tables.TableR
 // seedProviderGraph creates the shared provider/key/virtual-key graph used by deadlock tests.
 func seedProviderGraph(ctx context.Context, store *RDBConfigStore) error {
 	_, _ = store.DeleteProvider(ctx, "openai")
-	_ = store.DeleteVirtualKey(ctx, "pg-vk")
+	_, _ = store.DeleteVirtualKey(ctx, "pg-vk")
 
 	if err := store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
 		"openai": {},

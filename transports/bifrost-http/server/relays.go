@@ -48,7 +48,7 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Manag
 		logger.Warn("failed to load relays: %v", err)
 	}
 	s.relays = manager
-	if h, ok := CreateHandler(handlers.NewRelaysHandler(manager, managers, s.Config, managers)); ok {
+	if h, ok := CreateHandler(handlers.NewRelaysHandler(manager, managers, s.Config)); ok {
 		s.RelaysHandler = h
 		// The server resolves redacted keys for the LLM logs filter data; Relay Logs use the same.
 		h.SetRedactedKeysResolver(s)
@@ -164,11 +164,17 @@ func (s *BifrostHTTPServer) UpdateRelay(ctx context.Context, name string, cfg *s
 	return s.relays.Update(ctx, name, cfg)
 }
 
-// DeleteRelay deletes one relay locally and returns the store's delete result, whose holders name
-// the keys whose grants it took away.
+// DeleteRelay deletes one relay locally, then re-reads the delete's holders, the keys whose grants it
+// took away (see removeAfterDelete). It returns the store's delete result; once the delete has
+// committed, a failed re-read is returned with it as a *lib.SavedNotAppliedError.
 func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	if s.relays == nil {
 		return schemas.DeleteResult{}, errRelaysNotInitialized
 	}
-	return s.relays.Delete(ctx, name)
+	deleted, err := s.relays.Delete(ctx, name)
+	if err != nil {
+		return deleted, err
+	}
+	_, holders := lib.DeleteResultRefs(deleted)
+	return deleted, s.removeAfterDelete(ctx, nil, holders)
 }

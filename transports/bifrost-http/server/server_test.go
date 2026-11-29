@@ -215,8 +215,9 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, scopedModelConfigIDs(gs, vkScope, keyID), "a key-scoped model config the write deleted stops enforcing")
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, keyID))
-	require.NoError(t, server.RemoveVirtualKey(ctx, keyID))
+	deleted, err := store.DeleteVirtualKey(ctx, keyID)
+	require.NoError(t, err)
+	require.NoError(t, server.RemoveVirtualKey(ctx, keyID, deleted))
 	_, ok = gs.GetVirtualKeyByID(ctx, keyID)
 	require.False(t, ok, "the removed key is gone")
 	_, ok = gs.GetVirtualKey(ctx, "sk-bf-app")
@@ -386,7 +387,7 @@ func TestVirtualMCPAssignmentsFollowTheKey(t *testing.T) {
 
 	_, err = store.DeleteVirtualMCP(ctx, def.ID)
 	require.NoError(t, err)
-	require.NoError(t, server.RemoveVirtualMCP(ctx, def.ID))
+	require.NoError(t, server.RemoveVirtualMCP(ctx, def.ID, nil))
 	_, held = server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
 	require.False(t, held, "the removed definition is gone")
 }
@@ -3764,9 +3765,9 @@ func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 	_, ok := config.LiveStore.Collections.Teams.Get("team-1")
 	require.True(t, ok, "the live store still follows the write")
 
-	_, err = config.ConfigStore.DeleteTeam(ctx, "team-1")
+	deleted, err := config.ConfigStore.DeleteTeam(ctx, "team-1")
 	require.NoError(t, err)
-	require.EqualError(t, server.RemoveTeam(ctx, "team-1"), pluginErr.Error(), "the plugin's absence is reported")
+	require.EqualError(t, server.RemoveTeam(ctx, "team-1", deleted), pluginErr.Error(), "the plugin's absence is reported")
 	_, ok = config.LiveStore.Collections.Teams.Get("team-1")
 	require.False(t, ok, "the live store still follows the delete")
 }
@@ -3784,10 +3785,10 @@ func scopedModelConfigIDs(gs *governance.LocalGovernanceStore, scope, scopeID st
 }
 
 // TestRemovingADeletedTeamOrCustomerClearsItsReferences checks that removing a team or customer
-// whose row the database has deleted leaves no key or team naming it, as the removal always
-// has: the records under it are re-read with the reference the delete cleared. The delete routes
-// therefore delete the row before they remove the record; removed first, the records under it
-// would be re-read still naming it.
+// whose row the database has deleted leaves no key or team naming it: the holders the delete's
+// transaction found are re-read with the reference the delete cleared. The delete routes therefore
+// delete the row before they remove the record; removed first, the records under it would be
+// re-read still naming it.
 func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -3808,9 +3809,9 @@ func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "team-1", vk.TeamID)
 
-	_, err = cs.DeleteTeam(ctx, "team-1")
+	deleted, err := cs.DeleteTeam(ctx, "team-1")
 	require.NoError(t, err)
-	require.NoError(t, server.RemoveTeam(ctx, "team-1"))
+	require.NoError(t, server.RemoveTeam(ctx, "team-1", deleted))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-team")
 	require.True(t, ok)
 	require.Empty(t, vk.TeamID, "a key under a deleted team names no team")
@@ -3818,15 +3819,101 @@ func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	require.NoError(t, cs.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-2", Name: "Data", CustomerID: schemas.Ptr("cust-1")}))
 	_, err = server.ReloadTeam(ctx, "team-2")
 	require.NoError(t, err)
-	_, err = cs.DeleteCustomer(ctx, "cust-1")
+	deleted, err = cs.DeleteCustomer(ctx, "cust-1")
 	require.NoError(t, err)
-	require.NoError(t, server.RemoveCustomer(ctx, "cust-1"))
+	require.NoError(t, server.RemoveCustomer(ctx, "cust-1", deleted))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-cust")
 	require.True(t, ok)
 	require.Empty(t, vk.CustomerID, "a key under a deleted customer names no customer")
 	team, ok := server.Config.LiveStore.Collections.Teams.Get("team-2")
 	require.True(t, ok)
 	require.Empty(t, team.CustomerID, "a team under a deleted customer names no customer")
+}
+
+// TestRemovingADeletedGovernanceRowDropsTheRowsItsDeleteRemoved checks that removing a deleted
+// virtual key, team or customer also drops the rows its delete's result names as removed, by ID and
+// with no read: the named model config's row stays in the database, so a re-read would keep it.
+func TestRemovingADeletedGovernanceRowDropsTheRowsItsDeleteRemoved(t *testing.T) {
+	cases := []struct {
+		name string
+		// seed commits the row and brings it into memory.
+		seed func(t *testing.T, ctx context.Context, server *BifrostHTTPServer)
+		// remove deletes the row and makes memory follow with extra among the delete's removed rows.
+		remove func(t *testing.T, ctx context.Context, server *BifrostHTTPServer, extra schemas.RecordRef) error
+		// held reports whether memory still holds the deleted row's record.
+		held func(server *BifrostHTTPServer) bool
+	}{
+		{
+			name: "virtual key",
+			seed: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer) {
+				storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
+				_, err := server.ReloadVirtualKey(ctx, "vk-1")
+				require.NoError(t, err)
+			},
+			remove: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer, extra schemas.RecordRef) error {
+				deleted, err := server.Config.ConfigStore.DeleteVirtualKey(ctx, "vk-1")
+				require.NoError(t, err)
+				deleted.Removed = append(deleted.Removed, extra)
+				return server.RemoveVirtualKey(ctx, "vk-1", deleted)
+			},
+			held: func(server *BifrostHTTPServer) bool {
+				_, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+				return ok
+			},
+		},
+		{
+			name: "team",
+			seed: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer) {
+				require.NoError(t, server.Config.ConfigStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
+				_, err := server.ReloadTeam(ctx, "team-1")
+				require.NoError(t, err)
+			},
+			remove: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer, extra schemas.RecordRef) error {
+				deleted, err := server.Config.ConfigStore.DeleteTeam(ctx, "team-1")
+				require.NoError(t, err)
+				deleted.Removed = append(deleted.Removed, extra)
+				return server.RemoveTeam(ctx, "team-1", deleted)
+			},
+			held: func(server *BifrostHTTPServer) bool {
+				_, ok := server.Config.LiveStore.Collections.Teams.Get("team-1")
+				return ok
+			},
+		},
+		{
+			name: "customer",
+			seed: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer) {
+				require.NoError(t, server.Config.ConfigStore.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
+				_, err := server.ReloadCustomer(ctx, "cust-1")
+				require.NoError(t, err)
+			},
+			remove: func(t *testing.T, ctx context.Context, server *BifrostHTTPServer, extra schemas.RecordRef) error {
+				deleted, err := server.Config.ConfigStore.DeleteCustomer(ctx, "cust-1")
+				require.NoError(t, err)
+				deleted.Removed = append(deleted.Removed, extra)
+				return server.RemoveCustomer(ctx, "cust-1", deleted)
+			},
+			held: func(server *BifrostHTTPServer) bool {
+				_, ok := server.Config.LiveStore.Collections.Customers.Get("cust-1")
+				return ok
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := governedServer(t)
+			ctx := context.Background()
+			require.NoError(t, server.Config.ConfigStore.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-named", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+			_, err := server.ReloadModelConfig(ctx, "mc-named")
+			require.NoError(t, err)
+			tc.seed(t, ctx, server)
+			require.True(t, tc.held(server), "memory holds the record before the delete")
+
+			require.NoError(t, tc.remove(t, ctx, server, schemas.RecordRef{Kind: configstore.RecordKindModelConfig, ID: "mc-named"}))
+			require.False(t, tc.held(server), "the deleted record is gone")
+			_, ok := server.Config.LiveStore.Collections.ModelConfigs.Get("mc-named")
+			require.False(t, ok, "the row the delete's result names as removed is dropped without a read")
+		})
+	}
 }
 
 // keyReadHold holds the first read of key rows the live store makes once armed open after it has
@@ -3958,53 +4045,10 @@ func TestRemoveProviderWithoutGovernanceOrCatalog(t *testing.T) {
 			defer client.Shutdown()
 
 			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
-			require.NoError(t, server.RemoveProvider(context.Background(), provider))
-			require.False(t, cfg.IsProviderConfigured(provider))
-		})
-	}
-}
-
-// deleteProviderErrStore answers every provider delete with err.
-type deleteProviderErrStore struct {
-	configstore.ConfigStore
-	err error
-}
-
-// DeleteProvider fails with err.
-func (s deleteProviderErrStore) DeleteProvider(context.Context, schemas.ModelProvider, ...*gorm.DB) (schemas.DeleteResult, error) {
-	return schemas.DeleteResult{}, s.err
-}
-
-// TestRemoveProviderStoreErrors pins that an already deleted provider is lib.ErrNotFound and any other store error is not.
-func TestRemoveProviderStoreErrors(t *testing.T) {
-	prevLogger := logger
-	logger = noopTestLogger{}
-	defer func() { logger = prevLogger }()
-	lib.SetLogger(noopTestLogger{})
-
-	for _, tc := range []struct {
-		name     string
-		err      error
-		notFound bool
-	}{
-		{"already deleted", configstore.ErrNotFound, true},
-		{"database error", errors.New("connection refused"), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := libtest.Config(t, nil, nil)
-			cfg.ConfigStore = deleteProviderErrStore{ConfigStore: cfg.ConfigStore, err: tc.err}
-			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-				Account: lib.NewBaseAccount(cfg),
-				Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-			})
+			deleted, err := cfg.ConfigStore.DeleteProvider(context.Background(), provider)
 			require.NoError(t, err)
-			defer client.Shutdown()
-
-			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
-			err = server.RemoveProvider(context.Background(), "gone-provider")
-			require.Error(t, err)
-			require.Equal(t, tc.notFound, errors.Is(err, lib.ErrNotFound))
-			require.False(t, lib.IsSavedNotApplied(err))
+			require.NoError(t, server.RemoveProvider(context.Background(), provider, deleted))
+			require.False(t, cfg.IsProviderConfigured(provider))
 		})
 	}
 }

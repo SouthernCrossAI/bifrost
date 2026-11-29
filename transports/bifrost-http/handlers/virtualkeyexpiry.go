@@ -168,7 +168,7 @@ func (h *GovernanceHandler) runVKExpiryCleanupJob(ctx context.Context, job confi
 		}
 		// The store rechecks expiry and the flag under the delete's row lock, so a user
 		// who extended the expiry or cleared the flag since the scan keeps the key.
-		vk, err := h.configStore.DeleteExpiredVirtualKey(ctx, candidate.ID, now, deleteByDefault)
+		vk, deleted, err := h.configStore.DeleteExpiredVirtualKey(ctx, candidate.ID, now, deleteByDefault)
 		if errors.Is(err, configstore.ErrNotFound) || (err == nil && vk == nil) {
 			continue
 		}
@@ -183,7 +183,7 @@ func (h *GovernanceHandler) runVKExpiryCleanupJob(ctx context.Context, job confi
 		}
 		// The row is gone, so the key counts as deleted even if the in-memory eviction
 		// fails; the next reload from the store converges anyway.
-		if err := h.manager.RemoveVirtualKey(ctx, vk.ID); err != nil {
+		if err := h.manager.RemoveVirtualKey(ctx, vk.ID, deleted); err != nil {
 			logger.Error("vk expiry cleanup: failed to remove virtual key %s from memory: %v", vk.ID, err)
 		}
 		logger.Info("vk expiry cleanup: deleted expired virtual key %q (%s)", vk.Name, vk.ID)

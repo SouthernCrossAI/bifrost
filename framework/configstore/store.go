@@ -432,15 +432,16 @@ type ConfigStore interface {
 	// delete_after_expire is true, or unset when includeUnset is true.
 	ListExpiredVirtualKeysForDeletion(ctx context.Context, now time.Time, includeUnset bool) ([]tables.TableVirtualKey, error)
 	// DeleteExpiredVirtualKey deletes the key only if it is still expired and eligible
-	// under the row lock, returning the deleted row, or nil when it no longer qualifies.
-	DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error)
+	// under the row lock, returning the deleted row and its delete's result, or a nil row when it
+	// no longer qualifies.
+	DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, schemas.DeleteResult, error)
 	GetRedactedVirtualKeys(ctx context.Context, ids []string) ([]tables.TableVirtualKey, error) // leave ids empty to get all
 	GetVirtualKey(ctx context.Context, id string) (*tables.TableVirtualKey, error)
 	GetVirtualKeyByValue(ctx context.Context, value string) (*tables.TableVirtualKey, error)
 	GetVirtualKeyQuotaByValue(ctx context.Context, value string) (*tables.TableVirtualKey, error)
 	CreateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
 	UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
-	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
+	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, endpointNames []string, tx ...*gorm.DB) error
 

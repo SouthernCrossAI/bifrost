@@ -946,7 +946,7 @@ func TestModelRouterReloadFailures(t *testing.T) {
 		{"reset", h.resetModelRouter, "", support, "Model router reset", func(t *testing.T) {
 			assert.Equal(t, builtIn.Normalized().Keywords, read(t, "support").Keywords, "the built-in phrases are stored")
 		}},
-		{"delete", h.deleteModelRouter, "", support, "", func(t *testing.T) {
+		{"delete", h.deleteModelRouter, "", support, "Model router deleted", func(t *testing.T) {
 			_, err := store.GetModelRouter(context.Background(), "support")
 			assert.ErrorIs(t, err, configstore.ErrNotFound, "the router is deleted")
 			assert.Equal(t, []string{"support"}, manager.removedRouters)
@@ -957,13 +957,8 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, body := call(t, step.handler, step.body, step.params)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, "%v", body)
 			message := modelRouterErrorMessage(body)
-			if step.saved != "" {
-				assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
-				assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
-			} else {
-				assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
-				assert.Contains(t, message, "please restart bifrost to sync with the database")
-			}
+			assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
+			assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
 			step.stored(t)
 		})
 	}
@@ -1044,7 +1039,7 @@ func TestModelRouterScopeEntityRemoved(t *testing.T) {
 			func() error {
 				return store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-1", Name: "Key 1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: &active})
 			},
-			func() error { return store.DeleteVirtualKey(ctx, "vk-1") }},
+			func() error { _, err := store.DeleteVirtualKey(ctx, "vk-1"); return err }},
 		{"customer", "customer-1", "customer 'customer-1' not found",
 			func() error {
 				return store.CreateCustomer(ctx, &tables.TableCustomer{ID: "customer-1", Name: "Customer 1"})

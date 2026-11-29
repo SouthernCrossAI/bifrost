@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // TestValidateToolSpecs_NamesAClientByID pins that a Virtual MCP tool spec must name its client by
@@ -165,17 +166,20 @@ func TestVirtualMCPAssignmentReloadFailureAnswers500(t *testing.T) {
 	assert.Equal(t, []bool{true, false}, manager.reloads)
 }
 
-// vmcpDeleteGovernanceManager records the batched key reloads and the definition removals a Virtual
-// MCP delete asks for.
+// vmcpDeleteGovernanceManager records the definition removals a Virtual MCP delete asks for, with the
+// holders each one is handed, and answers each with err.
 type vmcpDeleteGovernanceManager struct {
 	reloadCountingGovernanceManager
 	removed []uint
+	holders []livestore.Ref
+	err     error
 }
 
-// RemoveVirtualMCP records the removal and drops nothing.
-func (m *vmcpDeleteGovernanceManager) RemoveVirtualMCP(_ context.Context, id uint) error {
+// RemoveVirtualMCP records the removal and its holders and drops nothing.
+func (m *vmcpDeleteGovernanceManager) RemoveVirtualMCP(_ context.Context, id uint, holders []livestore.Ref) error {
 	m.removed = append(m.removed, id)
-	return nil
+	m.holders = append(m.holders, holders...)
+	return m.err
 }
 
 // newVirtualMCPDeleteFixture saves a Virtual MCP assigned to one key and returns its ID.
@@ -197,10 +201,10 @@ func deleteVirtualMCPRequest(h *VirtualMCPHandler, id uint) *fasthttp.RequestCtx
 	return reqCtx
 }
 
-// TestDeleteVirtualMCPReloadsTheKeysItWasAssignedTo pins that a delete reloads, in one batch, the keys
-// the Virtual MCP was assigned to, listed before the delete cascaded over the assignments, so no key
-// record keeps the deleted ID.
-func TestDeleteVirtualMCPReloadsTheKeysItWasAssignedTo(t *testing.T) {
+// TestDeleteVirtualMCPHandsItsRemovalTheKeysItWasAssignedTo pins that a delete makes one removal
+// call carrying the keys the Virtual MCP was assigned to, as the delete's transaction found them
+// before cascading over the assignments, so no key record keeps the deleted ID.
+func TestDeleteVirtualMCPHandsItsRemovalTheKeysItWasAssignedTo(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	id := newVirtualMCPDeleteFixture(t, store)
 	gm := &vmcpDeleteGovernanceManager{}
@@ -208,18 +212,20 @@ func TestDeleteVirtualMCPReloadsTheKeysItWasAssignedTo(t *testing.T) {
 
 	reqCtx := deleteVirtualMCPRequest(h, id)
 	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
-	assert.Equal(t, [][]string{{"vk-assigned"}}, gm.reloadedBatches, "the assigned key is reloaded once, in one batch")
+	assert.Equal(t, []uint{id}, gm.removed, "one removal call")
+	assert.Equal(t, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-assigned"}}, gm.holders, "the assigned key is handed to the removal")
+	assert.Empty(t, gm.reloadedBatches, "no separate key reload")
 	assigned, err := store.GetVirtualKeyIDsForVirtualMCP(context.Background(), id)
 	require.NoError(t, err)
 	assert.Empty(t, assigned, "the delete cascaded over the assignment")
 }
 
-// TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload pins that a delete whose key reload fails
+// TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload pins that a delete whose removal fails
 // is saved but answered 500, as every write whose in-memory reload fails is.
 func TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	id := newVirtualMCPDeleteFixture(t, store)
-	gm := &vmcpDeleteGovernanceManager{reloadCountingGovernanceManager: reloadCountingGovernanceManager{batchErr: errors.New("database unreachable")}}
+	gm := &vmcpDeleteGovernanceManager{err: &lib.SavedNotAppliedError{Err: errors.New("database unreachable")}}
 	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: gm, logger: &mockLogger{}}
 
 	reqCtx := deleteVirtualMCPRequest(h, id)
@@ -230,35 +236,35 @@ func TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "the delete itself was saved")
 }
 
-// holderReadFailingStore is a config store whose listing of the keys a Virtual MCP is assigned to
-// fails.
-type holderReadFailingStore struct{ configstore.ConfigStore }
-
-// GetVirtualKeyIDsForVirtualMCP fails, as a database that cannot be read does.
-func (holderReadFailingStore) GetVirtualKeyIDsForVirtualMCP(context.Context, uint) ([]string, error) {
-	return nil, errors.New("database unreachable")
+// failTableReads makes every read of table on db fail, as a database that cannot be read does.
+func failTableReads(t *testing.T, db *gorm.DB, table string) {
+	t.Helper()
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_reads_"+table, func(tx *gorm.DB) {
+		if tx.Statement.Table == table {
+			_ = tx.AddError(errors.New("database unreachable"))
+		}
+	}))
 }
 
-// TestDeleteVirtualMCPRefusesWhenAssignedKeysCannotBeListed pins that a delete whose assigned keys
-// cannot be listed answers 500 and deletes nothing: keys it cannot list it cannot reload, and they
-// would keep the deleted ID. The definition and its assignments stay, and nothing is removed from
-// memory or reloaded.
+// TestDeleteVirtualMCPRefusesWhenAssignedKeysCannotBeListed pins that a delete whose transaction
+// cannot list the keys the Virtual MCP is assigned to answers 500 and deletes nothing: keys it cannot
+// list it cannot re-read, and they would keep the deleted ID. The definition and its assignments
+// stay, and nothing is removed from memory.
 func TestDeleteVirtualMCPRefusesWhenAssignedKeysCannotBeListed(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	id := newVirtualMCPDeleteFixture(t, store)
 	gm := &vmcpDeleteGovernanceManager{}
-	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: holderReadFailingStore{store}}, governanceManager: gm, logger: &mockLogger{}}
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: gm, logger: &mockLogger{}}
+	failTableReads(t, store.DB(), (configstoreTables.TableVirtualKeyVirtualMCP{}).TableName())
 
 	reqCtx := deleteVirtualMCPRequest(h, id)
 	assert.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
-	assert.Contains(t, string(reqCtx.Response.Body()), "nothing was deleted")
+	assert.NotContains(t, string(reqCtx.Response.Body()), "deleted in database", "a failed delete is not answered as saved")
 	assert.Empty(t, liveAuditChanges(reqCtx), "nothing was deleted, so nothing is recorded")
 	_, err := store.GetVirtualMCPByID(context.Background(), id)
 	assert.NoError(t, err, "the definition stays")
-	assigned, err := store.GetVirtualKeyIDsForVirtualMCP(context.Background(), id)
-	require.NoError(t, err)
+	var assigned []string
+	require.NoError(t, store.DB().Session(&gorm.Session{SkipHooks: true}).Raw("SELECT virtual_key_id FROM "+(configstoreTables.TableVirtualKeyVirtualMCP{}).TableName()).Scan(&assigned).Error)
 	assert.Equal(t, []string{"vk-assigned"}, assigned, "the assignment stays")
 	assert.Empty(t, gm.removed, "nothing is removed from memory")
-	assert.Empty(t, gm.reloadedBatches, "no key is reloaded")
-	assert.Empty(t, gm.reloaded, "no key is reloaded")
 }

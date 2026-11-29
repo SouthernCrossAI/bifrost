@@ -25,6 +25,10 @@ type PromptManager interface {
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
 	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error
+	// RemovePromptVersion drops a deleted version from memory without reading its row and re-reads
+	// holders, the records its delete's transaction found referring to it (its prompt, whose latest
+	// version may have moved), in one refresh.
+	RemovePromptVersion(ctx context.Context, id uint, holders []livestore.Ref) error
 }
 
 // PromptsHandler handles prompt repository endpoints
@@ -321,18 +325,10 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	}
 
 	existing, _ := h.store.GetFolderByID(ctx, id)
-	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
-	var promptIDs []string
-	prompts, err := h.store.GetPrompts(ctx, &id)
+	// The delete takes the folder's prompts with it and names them from its own transaction, so they
+	// are the ones dropped after.
+	deleted, err := h.store.DeleteFolder(ctx, id)
 	if err != nil {
-		logger.Error("failed to list the prompts of folder %s: %v", id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
-		return
-	}
-	for i := range prompts {
-		promptIDs = append(promptIDs, prompts[i].ID)
-	}
-	if _, err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "folder not found")
 			return
@@ -351,7 +347,7 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 		name = existing.Name
 	}
 	lib.RecordAuditChange(ctx, "prompt_folder.deleted", "prompt_folder", id, name, auditPromptFolder(existing), nil)
-	if !h.refreshPrompts(ctx, "Folder", "deleted", promptIDs, true) {
+	if !h.refreshPrompts(ctx, "Folder", "deleted", recordIDsOfKind(deleted.Removed, configstore.RecordKindPrompt), true) {
 		return
 	}
 	SendJSON(ctx, map[string]any{
@@ -735,7 +731,8 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// The version is read first: its prompt is what the refresh after the delete re-reads.
+	// The version is read first for the audit snapshot; the delete names its prompt as the holder
+	// memory re-reads.
 	existing, err := h.store.GetPromptVersionByID(ctx, uint(id))
 	if errors.Is(err, configstore.ErrNotFound) {
 		SendError(ctx, fasthttp.StatusNotFound, "version not found")
@@ -746,7 +743,8 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := h.store.DeletePromptVersion(ctx, uint(id)); err != nil {
+	deleted, err := h.store.DeletePromptVersion(ctx, uint(id))
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "version not found")
 			return
@@ -765,7 +763,10 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		name = promptVersionAuditName(promptName, existing)
 	}
 	lib.RecordAuditChange(ctx, "prompt_version.deleted", "prompt_version", idStr, name, auditPromptVersion(existing), nil)
-	if !h.refreshPrompts(ctx, "Prompt version", "deleted", []string{existing.PromptID}, false) {
+	_, holders := lib.DeleteResultRefs(deleted)
+	if err := h.manager.RemovePromptVersion(ctx, uint(id), holders); err != nil {
+		logger.Error("failed to remove prompt version %d from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Prompt version deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{

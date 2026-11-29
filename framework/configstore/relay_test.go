@@ -106,7 +106,7 @@ func TestDeleteVirtualKeyRemovesRelayGrants(t *testing.T) {
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("v-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	assert.Equal(t, []string{"vk-granted"}, relayGrantHolders(t, store, "tavily"))
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-granted"))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, "vk-granted")))
 	assert.Empty(t, relayGrantHolders(t, store, "tavily"), "the deleted key's grant rows are gone")
 }
 

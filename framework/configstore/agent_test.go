@@ -242,7 +242,7 @@ func TestDeleteVirtualKeyCleansUpAgentGrants(t *testing.T) {
 	now := time.Now().UTC()
 	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "fixture", AgentCardURL: "https://example.com", Enabled: true, VirtualKeyIDs: []string{vk.ID}, CreatedAt: now, UpdatedAt: now}))
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID)))
 	var count int64
 	require.NoError(t, store.DB().Model(&tables.TableVirtualKeyAgentGrant{}).Where("virtual_key_id = ?", vk.ID).Count(&count).Error)
 	require.Zero(t, count)

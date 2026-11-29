@@ -40,7 +40,11 @@ import (
 // may wrap its methods, for example to reach other nodes.
 type MCPManager interface {
 	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
-	RemoveMCPClient(ctx context.Context, id string) error
+	// RemoveMCPClient makes memory and the runtime follow an MCP client delete the handler committed:
+	// the runtime stops serving the client, its record is dropped and holders, the records the
+	// delete's transaction found granting it, are re-read; the caches bound to the client are evicted
+	// on every exit. A failure means memory or the runtime did not follow the saved delete.
+	RemoveMCPClient(ctx context.Context, id string, holders []livestore.Ref) error
 	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
 	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
@@ -4750,46 +4754,31 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 		targetName = existing.Name
 	}
 	before := auditMCPClient(h.store, existing)
-	// The delete cascades over the virtual keys' grants of this client. The keys holding one are listed
-	// first and reloaded once the rows are gone: left as cached, their grant would apply again to a
-	// client created later under the same client_id. Keys that cannot be listed cannot be reloaded, so
-	// nothing is deleted then; an unknown id falls through to the delete's 404.
-	var grantingVKs []string
-	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
-	if err == nil {
-		grantingVKs, err = h.virtualKeysGrantingMCPClient(ctx, row.ID)
-	}
-	if err != nil && !errors.Is(err, configstore.ErrNotFound) {
-		logger.Error(fmt.Sprintf("failed to read the virtual keys granting MCP client %s before deleting it: %v", id, err))
-		SendError(ctx, fasthttp.StatusInternalServerError, "failed to read the virtual keys that grant this MCP client, so nothing was deleted")
+	if h.store.ConfigStore == nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete MCP config: config store is not available")
 		return
 	}
-	// Delete from DB first to avoid memory/DB inconsistency if DB delete fails
-	if h.store.ConfigStore != nil {
-		if _, err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, id); err != nil {
-			// An unknown id leaves nothing to remove: the runtime manager is not reached.
-			if errors.Is(err, configstore.ErrNotFound) {
-				SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("failed to delete MCP config: %v", err))
-				return
-			}
-			logger.Error(fmt.Sprintf("Failed to delete MCP client config from database: %v", err))
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete MCP config: %v", err))
+	// The delete cascades over the virtual keys' grants of this client and names, from its own
+	// transaction, the keys that held one: left as cached, their grant would apply again to a client
+	// created later under the same client_id.
+	deleted, err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, id)
+	if err != nil {
+		// An unknown id leaves nothing to remove: the runtime manager is not reached.
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("failed to delete MCP config: %v", err))
 			return
 		}
-	}
-	// The row is gone even if the runtime removal below fails.
-	lib.RecordAuditChange(ctx, "mcp_client.deleted", "mcp_client", id, targetName, before, nil)
-	keysReloadErr := reloadGrantingVirtualKeys(ctx, h.governanceManager, grantingVKs)
-	// RemoveMCPClient also evicts the client's cached OAuth access tokens
-	// and header credentials internally, covering the rows the database
-	// delete above cascaded over. It runs whether or not the keys reloaded, so
-	// the deleted client is never left connected.
-	if err := h.manager.RemoveMCPClient(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove MCP client: %v", err))
+		logger.Error(fmt.Sprintf("Failed to delete MCP client config from database: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete MCP config")
 		return
 	}
-	if keysReloadErr != nil {
-		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after delete: %v", id, keysReloadErr))
+	// The row is gone even if the removal below fails.
+	lib.RecordAuditChange(ctx, "mcp_client.deleted", "mcp_client", id, targetName, before, nil)
+	// RemoveMCPClient also evicts the client's cached OAuth access tokens and header credentials,
+	// covering the rows the database delete above cascaded over.
+	_, holders := lib.DeleteResultRefs(deleted)
+	if err := h.manager.RemoveMCPClient(ctx, id, holders); err != nil {
+		logger.Error(fmt.Sprintf("failed to remove MCP client %s from memory after its delete: %v", id, err))
 		SendReloadFailure(ctx, "MCP client deleted")
 		return
 	}

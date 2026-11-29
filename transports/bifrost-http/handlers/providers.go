@@ -53,7 +53,11 @@ type ProviderManager interface {
 	// ReloadProvider reloads a provider after a write; isNew is set when the add endpoint created
 	// it, and unset when the update endpoint edited it.
 	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error)
-	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
+	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
+	// the provider and the rows deleted names as removed with it are dropped without reading the
+	// database, the holders it names are re-read, and the runtime stops serving the provider. A
+	// failure means memory did not follow the saved delete.
+	RemoveProvider(ctx context.Context, provider schemas.ModelProvider, deleted schemas.DeleteResult) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
 	// UpsertModelPricingAttributes writes the additional_attributes JSON on pricing rows, then
@@ -61,7 +65,9 @@ type ProviderManager interface {
 	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
-	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	// OnKeyDeleted follows a key delete whose memory removal already ran; holders are the records the
+	// delete's transaction found granting the key, which that removal re-read.
+	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string, holders []livestore.Ref) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
 	// refreshed.
@@ -905,28 +911,32 @@ func (h *ProviderHandler) deleteProvider(ctx *fasthttp.RequestCtx) {
 	}
 	defer h.lockProvider(provider)()
 
-	// Check if provider exists
 	var existing *configstore.ProviderConfig
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider)); ok {
 		existing = stored.Config.Redacted()
 	}
-
-	// Any failure answers 500, a failed database delete included: a success would hide a provider
-	// that is still stored, or still served from memory. A provider already deleted is not a failure.
-	err = h.manager.RemoveProvider(ctx, provider)
-	if err != nil && !errors.Is(err, lib.ErrNotFound) {
-		if lib.IsSavedNotApplied(err) {
-			logger.Error("Provider %s deleted but runtime cleanup failed: %v", provider, err)
-			lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Provider deleted but runtime cleanup failed: %v", err))
+	if h.config.ConfigStore == nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete provider: config store is not available")
+		return
+	}
+	// The delete takes the provider's keys, its model configs and the virtual keys' provider configs
+	// with it, and names, from its own transaction, the model configs it removed and the virtual keys
+	// that held a provider config.
+	deleted, err := h.config.ConfigStore.DeleteProvider(ctx, provider)
+	if err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
 			return
 		}
 		logger.Warn("Failed to delete provider %s: %v", provider, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete provider: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete provider")
 		return
 	}
-	if err == nil { // ErrNotFound: already deleted, so this request changed nothing
-		lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
+	lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
+	if err := h.manager.RemoveProvider(ctx, provider, deleted); err != nil {
+		logger.Error("Provider %s deleted but memory did not follow: %v", provider, err)
+		SendReloadFailure(ctx, "Provider deleted")
+		return
 	}
 
 	response := ProviderResponse{

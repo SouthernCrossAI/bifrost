@@ -28,7 +28,9 @@ type fakeMCPManagerVerifyOnly struct {
 func (m *fakeMCPManagerVerifyOnly) AddMCPClient(_ context.Context, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *fakeMCPManagerVerifyOnly) RemoveMCPClient(_ context.Context, _ string) error { return nil }
+func (m *fakeMCPManagerVerifyOnly) RemoveMCPClient(context.Context, string, []livestore.Ref) error {
+	return nil
+}
 func (m *fakeMCPManagerVerifyOnly) UpdateMCPClient(_ context.Context, _ string, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.updateCalls++
 	return nil

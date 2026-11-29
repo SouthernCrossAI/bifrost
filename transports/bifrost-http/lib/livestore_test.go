@@ -331,7 +331,8 @@ func TestProviderKeyWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 3.0, inMemory.Weight)
 
-	require.NoError(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err = cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k2")
 	require.False(t, ok)
 
@@ -379,10 +380,10 @@ func TestDBLookupRetryRereadsAFailedRead(t *testing.T) {
 	require.Equal(t, int32(2), reads.Load(), "the failed read and one retry")
 }
 
-// TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone checks a retried key delete whose row is
-// already gone, as after a delete whose refresh failed: it still answers not found, and memory and
-// the keys requests are served from drop the key, so the retry converges.
-func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
+// TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone checks a key delete whose row is already
+// gone, as after a delete made elsewhere: it answers not found and leaves memory and the keys
+// requests are served from as they are, since this delete removed nothing.
+func TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
@@ -401,24 +402,17 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 	_, ok := storedKey(cfg, schemas.OpenAI, "k2")
 	require.True(t, ok)
 
-	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"), ErrNotFound)
+	_, err = cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.ErrorIs(t, err, ErrNotFound)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k2")
-	require.False(t, ok, "the live record still holds the deleted key")
+	require.True(t, ok, "memory is left as it is")
 	keys, err := NewBaseAccount(cfg).GetKeysForProvider(ctx, schemas.OpenAI)
 	require.NoError(t, err)
 	var ids []string
 	for _, k := range keys {
 		ids = append(ids, k.ID)
 	}
-	require.Equal(t, []string{"k1"}, ids, "requests are still served the deleted key")
-
-	// With the provider's row gone too the answer stays not found and the key is dropped. A key
-	// delete never reads its provider, so the provider record stays until its own delete arrives.
-	_, err = cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI)
-	require.NoError(t, err)
-	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k1"), ErrNotFound)
-	_, ok = storedKey(cfg, schemas.OpenAI, "k1")
-	require.False(t, ok)
+	require.ElementsMatch(t, []string{"k1", "k2"}, ids, "the keys served are left as they are")
 }
 
 // failingReads makes every read of table on db fail while it is on, as an unreachable database
@@ -486,7 +480,8 @@ func TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	}
 	cfg.ConfigStore = writeThenFailReads{ConfigStore: cfg.ConfigStore, reads: reads}
 
-	require.NoError(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err := cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	require.Zero(t, reads.failed.Load(), "the removal read nothing")
 	keys, err := NewBaseAccount(cfg).GetKeysForProvider(ctx, schemas.OpenAI)
 	require.NoError(t, err)
@@ -828,9 +823,74 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 
 	_, err = c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID)
 	require.NoError(t, err)
-	require.NoError(t, c.RemoveMCPClient(ctx, client.ID))
+	require.NoError(t, c.RemoveMCPClient(ctx, client.ID, nil))
 	_, err = account.GetConfigForMCPClient(client.ID)
 	require.ErrorIs(t, err, ErrNotFound, "a removed client leaves memory")
+}
+
+// removeFailingMCPManager is an MCP manager whose runtime removal of a client fails, as when the
+// runtime cannot stop it. Everything else is the wrapped manager's.
+type removeFailingMCPManager struct {
+	coremcp.MCPManagerInterface
+	err error
+}
+
+// RemoveClient fails with err and leaves the client served.
+func (m removeFailingMCPManager) RemoveClient(string) error { return m.err }
+
+// TestRemoveMCPClientReturnsTheRuntimeFailureWithTheHolderReread checks an MCP client delete whose
+// runtime removal fails: the client keeps its record in memory and its holders are still re-read.
+// A re-read that fails once is retried and the runtime's error is returned alone; a re-read still
+// failing when the deadline ends the retries is returned with it, as a saved but not loaded error.
+func TestRemoveMCPClientReturnsTheRuntimeFailureWithTheHolderReread(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("found"), nil
+	})
+	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+	t.Cleanup(ts.Close)
+
+	c := providerStore(t, nil, nil)
+	runtime := newNoopProviderClient(t, c)
+	c.SetBifrostClient(runtime)
+	client := &schemas.MCPClientConfig{
+		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.AddMCPClient(ctx, client.ID))
+	require.NoError(t, c.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+	}))
+	holders := []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1"}}
+	stopFailed := errors.New("SYNTHETIC runtime could not stop the client")
+	runtime.SetMCPManager(removeFailingMCPManager{MCPManagerInterface: runtime.MCPManager, err: stopFailed})
+	_, err := c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID)
+	require.NoError(t, err)
+	reads := &failingReads{}
+	reads.install(t, c.ConfigStore.DB(), (configstoreTables.TableVirtualKey{}).TableName())
+
+	// The first re-read fails and its retry reads the holder: the runtime's error is returned alone.
+	reads.left.Store(1)
+	reads.on.Store(true)
+	err = c.RemoveMCPClient(ctx, client.ID, holders)
+	require.ErrorIs(t, err, stopFailed)
+	require.False(t, IsSavedNotApplied(err), "the retried re-read loaded the holder: %v", err)
+	require.Equal(t, int32(1), reads.failed.Load(), "the failed re-read was retried")
+
+	// Every re-read fails until the deadline ends the retries: both errors are returned.
+	reads.on.Store(true)
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err = c.RemoveMCPClient(short, client.ID, holders)
+	require.ErrorIs(t, err, stopFailed, "the runtime's error is kept")
+	require.True(t, IsSavedNotApplied(err), "the failed re-read is returned with it: %v", err)
+	require.Greater(t, reads.failed.Load(), int32(1), "the holder was re-read again")
+
+	_, ok := c.liveMCPClient(client.ID)
+	require.True(t, ok, "the client the runtime still serves keeps its record")
 }
 
 // TestMCPHeaderAllowlistFollowsTheClients checks the MCP header allowlist view: it combines every

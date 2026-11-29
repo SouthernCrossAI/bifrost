@@ -84,7 +84,7 @@ func (m *mockProviderManager) ReloadProvider(_ context.Context, provider schemas
 	return nil, nil
 }
 
-func (m *mockProviderManager) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
+func (m *mockProviderManager) RemoveProvider(ctx context.Context, provider schemas.ModelProvider, _ schemas.DeleteResult) error {
 	if m.remove != nil {
 		return m.remove(ctx, provider)
 	}
@@ -117,7 +117,7 @@ func (m *mockProviderManager) OnKeyUpdated(_ context.Context, _ schemas.ModelPro
 	return nil
 }
 
-func (m *mockProviderManager) OnKeyDeleted(_ context.Context, _ schemas.ModelProvider, _ string) error {
+func (m *mockProviderManager) OnKeyDeleted(_ context.Context, _ schemas.ModelProvider, _ string, _ []livestore.Ref) error {
 	return nil
 }
 

@@ -3880,11 +3880,12 @@ func (s *RDBConfigStore) ListExpiredVirtualKeysForDeletion(ctx context.Context, 
 }
 
 // DeleteExpiredVirtualKey deletes the key only if it is still expired and eligible
-// under the row lock, returning the deleted row, or nil when it no longer qualifies.
-// A key without its own flag is deleted only if includeUnset and the client default
-// read inside the transaction both allow it.
-func (s *RDBConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error) {
+// under the row lock, returning the deleted row and the result of its delete (see
+// DeleteVirtualKey), or a nil row when it no longer qualifies. A key without its own flag is
+// deleted only if includeUnset and the client default read inside the transaction both allow it.
+func (s *RDBConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, schemas.DeleteResult, error) {
 	var deleted *tables.TableVirtualKey
+	var result schemas.DeleteResult
 	err := s.DB().WithContext(ctx).Transaction(func(txDB *gorm.DB) error {
 		var vk tables.TableVirtualKey
 		if err := dbForUpdate(txDB.WithContext(ctx)).First(&vk, "id = ?", id).Error; err != nil {
@@ -3905,16 +3906,17 @@ func (s *RDBConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string,
 		if !vk.IsExpiredAt(now) || !vk.DeletesAfterExpire(includeUnset) {
 			return nil
 		}
-		if err := s.DeleteVirtualKey(ctx, id, txDB); err != nil {
+		keyResult, err := s.DeleteVirtualKey(ctx, id, txDB)
+		if err != nil {
 			return err
 		}
-		deleted = &vk
+		deleted, result = &vk, keyResult
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, schemas.DeleteResult{}, err
 	}
-	return deleted, nil
+	return deleted, result, nil
 }
 
 // GetVirtualKeys retrieves all virtual keys from the database.
@@ -4498,8 +4500,11 @@ func (s *RDBConfigStore) GetAllRedactedKeys(ctx context.Context, ids []string) (
 	return redactedKeys, nil
 }
 
-// DeleteVirtualKey deletes a virtual key from the database.
-func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error {
+// DeleteVirtualKey deletes a virtual key from the database, with the rows that belong to it. Memory
+// drops the records of those rows with the key's own record and keeps no other record this delete
+// changes, so the result is empty; a store that wraps this one fills it with what its own part of
+// the transaction changed.
+func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	var txDB *gorm.DB
 	if len(tx) > 0 {
 		txDB = tx[0]
@@ -4632,15 +4637,15 @@ func (s *RDBConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...
 		return nil
 	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	// Logged only once committed: inside a caller's transaction the revocation can still roll back.
 	if len(tx) == 0 && revokedGrants > 0 && s.logger != nil {
 		s.logger.Debug("[oauth2-token] event=family.revoked reason=virtual_key_deleted virtual_key_id=%s revoked_rows=%d", id, revokedGrants)
 	}
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
 // GetVirtualKeyProviderConfigs retrieves all virtual key provider configs from the database.

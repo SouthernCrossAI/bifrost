@@ -441,8 +441,8 @@ func buildLimitLinks[T any](links []registry.LimitLink[T]) []Option[T] {
 }
 
 // registerMCPUserDiscoveries registers the per-user MCP discoveries: bindings keyed by caller and
-// client, read in batches, removed with their client and re-read when it is refreshed, listed by
-// caller, and holding their discovery's shared copy.
+// client, read in batches, removed with their client, and a vk-mode binding with its virtual key,
+// re-read when either is refreshed, listed by caller, and holding their discovery's shared copy.
 func registerMCPUserDiscoveries(s *Store, c *Collections) error {
 	var err error
 	poolKey := func(d *registry.MCPUserDiscoveryContent) Hash { return Hash(d.PoolKey()) }
@@ -456,6 +456,7 @@ func registerMCPUserDiscoveries(s *Store, c *Collections) error {
 	},
 		ReadInBatches[registry.MCPUserDiscovery](DefaultReadBatch),
 		ChildIDsOf(KindMCPClient, registry.MCPUserDiscoveryClientID, registry.MCPUserDiscoveryIDsByClients, Cascade),
+		ChildIDsOf(KindVirtualKey, registry.MCPUserDiscoveryVirtualKeyID, registry.MCPUserDiscoveryIDsByVirtualKeys, Cascade),
 		MultiIndex(registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryCallers),
 		Interns(c.mcpDiscoveries, func(d *registry.MCPUserDiscovery) **registry.MCPUserDiscoveryContent { return &d.Discovery }),
 	)

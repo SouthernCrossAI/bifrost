@@ -3099,7 +3099,7 @@ func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			if deleteErr = h.configStore.DeleteVirtualKey(h.ctx, "vk1"); deleteErr == nil {
+			if _, deleteErr = h.configStore.DeleteVirtualKey(h.ctx, "vk1"); deleteErr == nil {
 				deleteErr = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk1", Remove: true}})
 			}
 		}()

@@ -30,7 +30,9 @@ func (m *fakeUpdateCredsMCPManager) UpdateMCPClientCredentials(_ context.Context
 func (m *fakeUpdateCredsMCPManager) AddMCPClient(_ context.Context, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *fakeUpdateCredsMCPManager) RemoveMCPClient(_ context.Context, _ string) error { return nil }
+func (m *fakeUpdateCredsMCPManager) RemoveMCPClient(context.Context, string, []livestore.Ref) error {
+	return nil
+}
 func (m *fakeUpdateCredsMCPManager) UpdateMCPClient(_ context.Context, _ string, _ *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	return nil
 }

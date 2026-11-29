@@ -55,11 +55,18 @@ type GovernanceManager interface {
 	// without it that switch clears the usage of every window that opened before
 	// the current boundary.
 	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
-	RemoveVirtualKey(ctx context.Context, id string) error
+	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
+	// follow a delete the handler committed: the deleted record is dropped without reading its row,
+	// with the rows the delete's transaction removed with it, and holders, the records that
+	// transaction found referring to it, are re-read, in one refresh; the caches bound to the record
+	// are evicted on every exit. deleted is the store delete's result, passed whole so that every
+	// removed row and holder its transaction named reaches memory. A failure means memory did not
+	// follow the saved delete.
+	RemoveVirtualKey(ctx context.Context, id string, deleted schemas.DeleteResult) error
 	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
-	RemoveTeam(ctx context.Context, id string) error
+	RemoveTeam(ctx context.Context, id string, deleted schemas.DeleteResult) error
 	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
-	RemoveCustomer(ctx context.Context, id string) error
+	RemoveCustomer(ctx context.Context, id string, deleted schemas.DeleteResult) error
 	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
 	RemoveModelConfig(ctx context.Context, id string) error
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
@@ -69,7 +76,7 @@ type GovernanceManager interface {
 	DeletePricingOverride(ctx context.Context, id string) error
 	// Virtual MCP cache refresh after a write, surgically per operation (mirrors the VK/team callbacks).
 	ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error
-	RemoveVirtualMCP(ctx context.Context, id uint) error
+	RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error
 	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error
 	// ReloadVirtualKeys reloads many virtual keys exactly as ReloadVirtualKey
 	// reloads one, from batched reads. Enterprise also propagates the reload to
@@ -3443,7 +3450,8 @@ func (h *GovernanceHandler) deleteVirtualKey(ctx *fasthttp.RequestCtx) {
 	// Budgets and rate limits live in model configs the delete cascades over, so load them for the audit snapshot first.
 	h.hydrateVKGovernance(ctx, vk)
 	// Deleting key from database
-	if err := h.configStore.DeleteVirtualKey(ctx, vkID); err != nil {
+	deleted, err := h.configStore.DeleteVirtualKey(ctx, vkID)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, 404, "Virtual key not found")
 			return
@@ -3452,15 +3460,14 @@ func (h *GovernanceHandler) deleteVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete virtual key")
 		return
 	}
-	// Removing key from in-memory store. RemoveVirtualKey also evicts the
-	// VK's cached OAuth access tokens and header credentials internally,
-	// covering the rows the database delete above cascaded over.
-	err = h.manager.RemoveVirtualKey(ctx, vk.ID)
-	if err != nil {
-		// But we ignore this error because its not
-		logger.Error("failed to remove virtual key: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "virtual_key.deleted", "virtual_key", vk.ID, vk.Name, auditVirtualKey(vk), nil)
+	// RemoveVirtualKey also evicts the key's cached OAuth access tokens and header credentials,
+	// covering the rows the database delete above cascaded over.
+	if err := h.manager.RemoveVirtualKey(ctx, vk.ID, deleted); err != nil {
+		logger.Error("failed to remove virtual key %s from memory after its delete: %v", vk.ID, err)
+		SendReloadFailure(ctx, "Virtual key deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Virtual key deleted successfully",
 	})
@@ -3884,7 +3891,8 @@ func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve team")
 		return
 	}
-	if _, err := h.configStore.DeleteTeam(ctx, teamID); err != nil {
+	deleted, err := h.configStore.DeleteTeam(ctx, teamID)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, 404, "Team not found")
 			return
@@ -3892,11 +3900,13 @@ func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete team")
 		return
 	}
-	// The row goes first: removing the team re-reads the keys under it, which then no longer name it.
-	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
-		logger.Error("failed to remove team: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "team.deleted", "team", team.ID, team.Name, auditTeam(team), nil)
+	// The row goes first: the keys the delete cleared the team from are re-read, and no longer name it.
+	if err := h.manager.RemoveTeam(ctx, team.ID, deleted); err != nil {
+		logger.Error("failed to remove team %s from memory after its delete: %v", team.ID, err)
+		SendReloadFailure(ctx, "Team deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team deleted successfully",
 	})
@@ -4273,7 +4283,8 @@ func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve customer")
 		return
 	}
-	if _, err := h.configStore.DeleteCustomer(ctx, customerID); err != nil {
+	deleted, err := h.configStore.DeleteCustomer(ctx, customerID)
+	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, 404, "Customer not found")
 			return
@@ -4281,12 +4292,14 @@ func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete customer")
 		return
 	}
-	// The row goes first: removing the customer re-reads the keys and teams under it, which then no
-	// longer name it.
-	if err := h.manager.RemoveCustomer(ctx, customer.ID); err != nil {
-		logger.Error("failed to remove customer: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
+	// The row goes first: the keys and teams the delete cleared the customer from are re-read, and no
+	// longer name it.
+	if err := h.manager.RemoveCustomer(ctx, customer.ID, deleted); err != nil {
+		logger.Error("failed to remove customer %s from memory after its delete: %v", customer.ID, err)
+		SendReloadFailure(ctx, "Customer deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Customer deleted successfully",
 	})
@@ -5071,12 +5084,12 @@ func (h *GovernanceHandler) deleteModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete model config")
 		return
 	}
-	// Remove model config from in-memory store
-	if err := h.manager.RemoveModelConfig(ctx, mcID); err != nil {
-		logger.Error("failed to remove model config from memory: %v", err)
-		// Continue anyway, the config is deleted from DB
-	}
 	lib.RecordAuditChange(ctx, "model_config.deleted", "model_config", mc.ID, mc.ModelName, mc, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mcID); err != nil {
+		logger.Error("failed to remove model config %s from memory after its delete: %v", mcID, err)
+		SendReloadFailure(ctx, "Model config deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Model config deleted successfully",
 	})
@@ -5360,6 +5373,8 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 	if deleted {
 		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
 			logger.Error("failed to remove provider governance from memory: %v", err)
+			SendReloadFailure(ctx, "Provider governance updated")
+			return
 		}
 	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
 		reloaded, err := h.manager.ReloadModelConfig(ctx, mc.ID)
@@ -5411,9 +5426,8 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	mc, err := h.configStore.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &providerName)
 	if err != nil {
-		if err == configstore.ErrNotFound {
-			// No provider-level governance to remove — treat as success (idempotent).
-			SendJSON(ctx, map[string]interface{}{"message": "Provider governance deleted successfully"})
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
 			return
 		}
 		logger.Error("failed to load provider governance: %v", err)
@@ -5422,18 +5436,24 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	// DeleteModelConfig cascades to the owned budget/rate-limit rows.
 	if err := h.configStore.DeleteModelConfig(ctx, mc.ID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
+			return
+		}
 		logger.Error("failed to delete provider governance: %v", err)
 		SendError(ctx, 500, "Failed to delete provider governance")
 		return
-	}
-	if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
-		logger.Error("failed to remove provider governance from memory: %v", err)
 	}
 	var before any
 	if r, ok := modelConfigToProviderGovernance(mc); ok {
 		before = r
 	}
 	lib.RecordAuditChange(ctx, "provider_governance.deleted", "provider_governance", providerName, providerName, before, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
+		logger.Error("failed to remove provider governance from memory: %v", err)
+		SendReloadFailure(ctx, "Provider governance deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Provider governance deleted successfully",
 	})
@@ -5789,6 +5809,8 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// deletePricingOverride handles DELETE /api/governance/pricing-overrides/{id}: it deletes the
+// override, then drops it from memory.
 func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 	id := ctx.UserValue("id").(string)
 	existing, _ := h.configStore.GetPricingOverrideByID(ctx, id)
@@ -5801,10 +5823,6 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete pricing override")
 		return
 	}
-
-	if err := h.manager.DeletePricingOverride(ctx, id); err != nil {
-		logger.Warn("failed to delete pricing override from memory: %v", err)
-	}
 	targetName := id
 	var before any
 	if existing != nil {
@@ -5812,6 +5830,11 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.deleted", "pricing_override", id, targetName, before, nil)
+	if err := h.manager.DeletePricingOverride(ctx, id); err != nil {
+		logger.Error("failed to delete pricing override %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Pricing override deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Pricing override deleted successfully",
 	})

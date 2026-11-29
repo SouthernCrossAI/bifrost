@@ -5973,7 +5973,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 					logger.Debug("keeping virtual key %s absent from config.json: protected by prune guard", vkID)
 					continue
 				}
-				if err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
+				if _, err := config.ConfigStore.DeleteVirtualKey(ctx, vkID, tx); err != nil {
 					return fmt.Errorf("failed to delete virtual key %s: %w", vkID, err)
 				}
 			}
@@ -9978,66 +9978,62 @@ func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelPr
 	return nil
 }
 
-// RemoveProviderKey deletes one key of an existing provider from the config store, drops its
-// record from the live store without reading the database, and rebuilds the provider's instance.
-// The removal cannot fail on a read, so a deleted key stops serving even when the database is
-// unreachable right after the delete. A key whose row is already gone, as after a delete made
-// elsewhere, is dropped and rebuilt the same way, and then answers ErrNotFound.
-func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+// RemoveProviderKey deletes one key of an existing provider from the config store and makes memory
+// and the runtime follow: the key's record is dropped without reading the database and the virtual
+// keys whose grants the delete took away are re-read, in one refresh, then the provider's instance
+// is rebuilt. A key memory does not hold, or whose row is already gone, answers ErrNotFound and
+// leaves memory as it is. Once the delete has committed, the delete's result is returned, with a
+// *SavedNotAppliedError when the re-read or the rebuild fails; the key's removal stands either way,
+// so the instance is rebuilt without the key even when the re-read failed.
+func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (schemas.DeleteResult, error) {
 	if _, ok := c.liveProviderKey(provider, keyID); !ok {
-		return ErrNotFound
+		return schemas.DeleteResult{}, ErrNotFound
 	}
 	if c.ConfigStore == nil {
-		return ErrNoConfigStore
+		return schemas.DeleteResult{}, ErrNoConfigStore
 	}
-	_, err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID)
-	gone := errors.Is(err, configstore.ErrNotFound)
-	if err != nil && !gone {
-		return fmt.Errorf("failed to delete provider key from store: %w", err)
-	}
-	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true}); err != nil {
-		if gone {
-			return err
+	deleted, err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID)
+	if err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return &SavedNotAppliedError{Err: err}
+		return schemas.DeleteResult{}, fmt.Errorf("failed to delete provider key from store: %w", err)
+	}
+	removed, holders := DeleteResultRefs(deleted)
+	removed = append([]livestore.Ref{{Kind: livestore.KindProviderKey, ID: keyID}}, removed...)
+	var followErr error
+	if err := RemoveAfterDelete(ctx, c.LiveStore, removed, holders); err != nil {
+		followErr = fmt.Errorf("failed to refresh provider key %s: %w", keyID, err)
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
-		err = fmt.Errorf("failed to update provider: %w", err)
-		if gone {
-			return err
-		}
-		return &SavedNotAppliedError{Err: err}
+		followErr = errors.Join(followErr, &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)})
 	}
-	if gone {
-		return ErrNotFound
+	if followErr != nil {
+		return deleted, followErr
 	}
 	logger.Info("Removed key %s from provider: %s", keyID, provider)
-	return nil
+	return deleted, nil
 }
 
 // RemoveProvider deletes a provider and its keys from the config store and drops it from the live
-// store. When the store holds no such provider the live store still drops it, and ErrNotFound is
-// returned. With BifrostContextKeySkipDBUpdate set, the rows are already gone from the config store,
-// so only the live store changes.
+// store, for a provider add that is rolled back. When the store holds no such provider the live
+// store still drops it, and ErrNotFound is returned.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	skipDBUpdate, _ := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool)
+	if c.ConfigStore == nil {
+		return ErrNoConfigStore
+	}
 	var notFound error
-	if !skipDBUpdate {
-		if c.ConfigStore == nil {
-			return ErrNoConfigStore
+	if _, err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		if !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to delete provider config from store: %w", err)
 		}
-		if _, err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
-			if !errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("failed to delete provider config from store: %w", err)
-			}
-			notFound = ErrNotFound // already deleted: memory only has to catch up
-		}
+		notFound = ErrNotFound // already deleted: memory only has to catch up
 	}
 	if !c.IsProviderConfigured(provider) {
 		return notFound
 	}
 	if err := c.removeProvider(ctx, provider); err != nil {
-		if skipDBUpdate || notFound != nil {
+		if notFound != nil {
 			return err
 		}
 		return &SavedNotAppliedError{Err: err}
@@ -10151,11 +10147,15 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts
 	return nil
 }
 
-// RemoveMCPClient removes an MCP client whose row the caller has deleted: from the runtime, from
-// the MCP catalog, whose prices are keyed by client name and would otherwise apply to the next
-// client registered under the same name, and from the live store. A client the live store no
-// longer holds is already removed.
-func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
+// RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
+// runtime stops serving the client, then the client's record is dropped without reading the
+// database and holders, the records whose grants the delete took away, are re-read, in one
+// refresh. The MCP catalog prices tools from the record, so its prices, keyed by client name, go
+// with it and do not apply to the next client registered under that name. When the runtime cannot
+// stop the client its record stays, the holders are still re-read, since their grant rows are gone,
+// and the runtime's error is returned, joined with the re-read's when that fails too. Otherwise a
+// failed re-read is a *SavedNotAppliedError.
+func (c *Config) RemoveMCPClient(ctx context.Context, id string, holders []livestore.Ref) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10165,13 +10165,26 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	// A client is configured but not registered at runtime when its initialization failed.
 	if c.mcpClientRegistered(id) {
 		if err := c.client.RemoveMCPClient(id); err != nil {
-			return fmt.Errorf("failed to remove MCP client: %w", err)
+			removeErr := fmt.Errorf("failed to remove MCP client: %w", err)
+			if len(holders) > 0 {
+				if refreshErr := RefreshLiveStore(ctx, c.LiveStore, holders); refreshErr != nil {
+					return errors.Join(removeErr, fmt.Errorf("failed to re-read the holders of MCP client %s after its delete: %w", id, refreshErr))
+				}
+			}
+			return removeErr
 		}
 	}
-	if _, ok := c.liveMCPClient(id); !ok {
+	var removed []livestore.Ref
+	if _, ok := c.liveMCPClient(id); ok {
+		removed = []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}
+	}
+	if len(removed) == 0 && len(holders) == 0 {
 		return nil
 	}
-	return c.removeMCPClient(ctx, id)
+	if err := RemoveAfterDelete(ctx, c.LiveStore, removed, holders); err != nil {
+		return fmt.Errorf("failed to refresh MCP client %s: %w", id, err)
+	}
+	return nil
 }
 
 // DisableMCPClient persists disabled=true to the DB, re-reads the row into the

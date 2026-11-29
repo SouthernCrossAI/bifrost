@@ -362,18 +362,27 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 	return nil
 }
 
-// RemoveMCPClient removes an MCP client from the in-memory store
-func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
-	if err := s.Config.RemoveMCPClient(ctx, id); err != nil {
+// RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
+// runtime stops serving it, its record is dropped and holders, the virtual keys whose grants the
+// delete took away, are re-read (see lib.Config.RemoveMCPClient). The hosted MCP server is synced
+// whatever that returned, so it lists what the runtime serves even when a holder re-read failed.
+// The OAuth tokens, header credentials and per-user discoveries bound to the client, and the caches
+// of the holders, are evicted on every exit.
+func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string, holders []livestore.Ref) error {
+	defer func() {
+		s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
+		s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
+		s.evictHolderCaches(holders)
+	}()
+	err := s.Config.RemoveMCPClient(ctx, id, holders)
+	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
+		logger.Warn("failed to sync MCP servers after removing client: %v", syncErr)
+	}
+	if err != nil {
 		return err
 	}
-	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
-		logger.Warn("failed to sync MCP servers after removing client: %v", err)
-	}
-	s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
-	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
-	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
-	return nil
+	return s.holderPluginError(holders)
 }
 
 // CloseAndMarkNeedsReauth closes a shared MCP client's live upstream
@@ -512,6 +521,12 @@ func governancePluginNameFromContext(ctx context.Context) string {
 	return governance.PluginName
 }
 
+// RemovePromptVersion drops a deleted prompt version from memory without reading its row and re-reads
+// holders, the prompt whose latest version the delete may have moved, in one refresh.
+func (s *BifrostHTTPServer) RemovePromptVersion(ctx context.Context, id uint, holders []livestore.Ref) error {
+	return s.removeAfterDelete(ctx, []livestore.Ref{{Kind: livestore.KindPromptVersion, ID: registry.NumericID(id)}}, holders)
+}
+
 // RefreshPrompts brings the named prompts, with their versions, into memory after a write, or drops
 // them when removed is set. The live store holds prompts whether or not the prompts plugin is
 // loaded, so memory follows the database either way. With no IDs there is nothing to refresh.
@@ -575,24 +590,61 @@ func (s *BifrostHTTPServer) removeRecord(ctx context.Context, kind livestore.Kin
 	return s.refreshRows(ctx, []livestore.Ref{{Kind: kind, ID: id, Remove: true}})
 }
 
-// removeGoverned drops a deleted governance row's record from the live store, returning what a
-// governance removal has always returned: without the governance plugin, its error (the record is
-// still dropped, so the live store follows the database either way); otherwise a failure to read
-// the row other than its absence, with the record kept, since the delete cannot be confirmed.
-// read is nil for rows a removal never read.
-func (s *BifrostHTTPServer) removeGoverned(ctx context.Context, kind livestore.Kind, id string, read func(context.Context) error) error {
-	if _, err := s.getGovernancePlugin(); err != nil {
-		if removeErr := s.removeRecord(ctx, kind, id); removeErr != nil {
-			logger.Warn("failed to drop %s %s from the live store: %v", kind, id, removeErr)
-		}
+// removeAfterDelete makes memory follow a delete the caller committed: removed are dropped, with no
+// read, and holders re-read, in one lib.RemoveAfterDelete, so the removal stands whatever the re-read
+// returns. The caches bound to each virtual key among the holders are evicted on every exit, as
+// ReloadVirtualKeys evicts them, and virtual key holders need the governance plugin, whose absence
+// is returned after the refresh, as ReloadVirtualKeys returns it. A failure is a
+// *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) removeAfterDelete(ctx context.Context, removed, holders []livestore.Ref) error {
+	defer s.evictHolderCaches(holders)
+	live, err := s.liveStore()
+	if err != nil {
+		return &lib.SavedNotAppliedError{Err: err}
+	}
+	if err := lib.RemoveAfterDelete(ctx, live, removed, holders); err != nil {
 		return err
 	}
-	if read != nil && s.Config != nil && s.Config.ConfigStore != nil {
-		if err := read(ctx); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-			return err
+	return s.holderPluginError(holders)
+}
+
+// evictHolderCaches drops the caches bound to each virtual key among a delete's holders, which the
+// delete's re-read just changed.
+func (s *BifrostHTTPServer) evictHolderCaches(holders []livestore.Ref) {
+	for _, ref := range holders {
+		if ref.Kind == livestore.KindVirtualKey {
+			s.evictVirtualKeyCaches(ref.ID)
 		}
 	}
-	return s.removeRecord(ctx, kind, id)
+}
+
+// holderPluginError is the governance plugin's absence, as a *lib.SavedNotAppliedError, when a
+// delete's holders include virtual keys, which governance enforces; nil otherwise.
+func (s *BifrostHTTPServer) holderPluginError(holders []livestore.Ref) error {
+	for _, ref := range holders {
+		if ref.Kind != livestore.KindVirtualKey {
+			continue
+		}
+		if _, err := s.getGovernancePlugin(); err != nil {
+			return &lib.SavedNotAppliedError{Err: err}
+		}
+		return nil
+	}
+	return nil
+}
+
+// removeGoverned drops a deleted governance row's record from the live store without reading the
+// row, with the rows deleted names as removed, and re-reads deleted's holders, in one refresh (see
+// removeAfterDelete). Without the governance plugin the records are still dropped, so the live
+// store follows the database either way, and the plugin's error is returned.
+func (s *BifrostHTTPServer) removeGoverned(ctx context.Context, kind livestore.Kind, id string, deleted schemas.DeleteResult) error {
+	_, pluginErr := s.getGovernancePlugin()
+	removed, holders := lib.DeleteResultRefs(deleted)
+	err := s.removeAfterDelete(ctx, append([]livestore.Ref{{Kind: kind, ID: id}}, removed...), holders)
+	if pluginErr != nil {
+		return pluginErr
+	}
+	return err
 }
 
 // overlayBudgetUsage gives budget, a row just read from the database, the usage, last reset and
@@ -794,11 +846,11 @@ func (s *BifrostHTTPServer) ReloadVirtualMCP(ctx context.Context, id uint, opts 
 	return s.refreshRow(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id), opts...)
 }
 
-// RemoveVirtualMCP drops a deleted Virtual MCP definition from memory. The delete handler reloads
-// the keys that were assigned it, so their records drop its ID; until then resolution skips an ID
-// whose definition is gone.
-func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error {
-	return s.removeRecord(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id))
+// RemoveVirtualMCP drops a deleted Virtual MCP definition from memory and re-reads holders, the keys
+// that were assigned it, so their records drop its ID, in one refresh (see removeAfterDelete). Until
+// a failed re-read is repaired, resolution skips an ID whose definition is gone.
+func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint, holders []livestore.Ref) error {
+	return s.removeAfterDelete(ctx, []livestore.Ref{{Kind: livestore.KindVirtualMCP, ID: registry.VirtualMCPKey(id)}}, holders)
 }
 
 // ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote (attached) or
@@ -871,19 +923,17 @@ func (s *BifrostHTTPServer) AdoptCalendarAlignmentInMemory(ctx context.Context, 
 	return nil
 }
 
-// RemoveVirtualKey drops a deleted virtual key from memory, with its budgets, rate limit and
-// key-scoped model configs, and the token, credential and discovery caches bound to it. A failure
-// to read the row, other than its absence, keeps the key; see removeGoverned.
-func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) error {
-	err := s.removeGoverned(ctx, livestore.KindVirtualKey, id, func(ctx context.Context) error {
-		_, err := s.Config.ConfigStore.GetVirtualKey(ctx, id)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	s.evictVirtualKeyCaches(id)
-	return nil
+// RemoveVirtualKey drops a deleted virtual key from memory without reading its row, with its
+// budgets, rate limit, key-scoped model configs and vk-mode per-user discoveries, which the live
+// store removes with it, and the rows deleted names as removed, re-reads deleted's holders, and
+// evicts the OAuth tokens and header credentials bound to the key on every exit; see
+// removeGoverned.
+func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string, deleted schemas.DeleteResult) error {
+	defer func() {
+		s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
+		s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
+	}()
+	return s.removeGoverned(ctx, livestore.KindVirtualKey, id, deleted)
 }
 
 // ReloadTeam brings a written team into memory and returns its row. The team is refreshed in the
@@ -925,14 +975,11 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	return preloadedTeam, nil
 }
 
-// RemoveTeam drops a deleted team from memory with its budgets and rate limit; the keys under it
-// are re-read with the team cleared. A failure to read the row, other than its absence, keeps the
-// team; see removeGoverned.
-func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindTeam, id, func(ctx context.Context) error {
-		_, err := s.Config.ConfigStore.GetTeam(ctx, id)
-		return err
-	})
+// RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
+// limit and the rows deleted names as removed, and re-reads deleted's holders, the keys the delete
+// cleared the team from; see removeGoverned.
+func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string, deleted schemas.DeleteResult) error {
+	return s.removeGoverned(ctx, livestore.KindTeam, id, deleted)
 }
 
 // ReloadCustomer brings a written customer into memory and returns its row. The customer is
@@ -973,14 +1020,11 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	return preloadedCustomer, nil
 }
 
-// RemoveCustomer drops a deleted customer from memory with its budgets and rate limit; the teams
-// and keys under it are re-read with the customer cleared. A failure to read the row, other than
-// its absence, keeps the customer; see removeGoverned.
-func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindCustomer, id, func(ctx context.Context) error {
-		_, err := s.Config.ConfigStore.GetCustomer(ctx, id)
-		return err
-	})
+// RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
+// and rate limit and the rows deleted names as removed, and re-reads deleted's holders, the teams
+// and keys the delete cleared the customer from; see removeGoverned.
+func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string, deleted schemas.DeleteResult) error {
+	return s.removeGoverned(ctx, livestore.KindCustomer, id, deleted)
 }
 
 // ModelConfigIndexKey reports the spelling the governance store indexes a model config
@@ -1049,9 +1093,10 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	return preloadedMC, nil
 }
 
-// RemoveModelConfig drops a deleted model config from memory with its budgets and rate limit.
+// RemoveModelConfig drops a deleted model config from memory, without reading its row, with its
+// budgets and rate limit; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindModelConfig, id, nil)
+	return s.removeGoverned(ctx, livestore.KindModelConfig, id, schemas.DeleteResult{})
 }
 
 // ReloadProvider reloads persisted provider settings into the live client. isNew says whether the
@@ -1163,36 +1208,39 @@ func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvide
 	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, ok && stored.Config.IgnoreProviderCost)
 }
 
-// RemoveProvider removes a provider from the in-memory store
-func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	err := s.Client.RemoveProvider(provider)
-	if err != nil && !strings.Contains(err.Error(), "not found") {
-		logger.Error("failed to remove provider from client: %v", err)
+// RemoveProvider makes memory and the runtime follow a provider delete the caller committed. The
+// provider's record, with its keys and limits, and the rows deleted names as removed with it (its
+// model configs) are dropped without reading the database, and the holders deleted names, the
+// virtual keys whose provider configs the delete took away, are re-read, in one refresh (see
+// removeAfterDelete). The runtime then stops serving the provider whatever the refresh returned; a
+// failure there is returned as a *lib.SavedNotAppliedError, joined with the refresh's. The
+// catalog's live models, key configs and cost setting for the provider are evicted on every exit.
+// Without the governance plugin the removal stands and its absence is returned.
+func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas.ModelProvider, deleted schemas.DeleteResult) error {
+	defer func() {
+		if s.Config.ModelCatalog == nil {
+			return // no catalog means no cached pricing or live models to drop
+		}
+		s.Config.ModelCatalog.InvalidateLiveProvider(provider)
+		s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
+		s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
+	}()
+	removed, holders := lib.DeleteResultRefs(deleted)
+	removed = append([]livestore.Ref{{Kind: livestore.KindProvider, ID: string(provider)}}, removed...)
+	err := s.removeAfterDelete(ctx, removed, holders)
+	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil && !strings.Contains(stopErr.Error(), "not found") {
+		err = errors.Join(err, &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to remove provider %s from client: %w", provider, stopErr)})
+	}
+	if err != nil {
 		return err
 	}
-	removeErr := s.Config.RemoveProvider(ctx, provider)
-	if removeErr != nil && !errors.Is(removeErr, lib.ErrNotFound) {
-		logger.Error("failed to remove provider from config: %v. Client and config may be out of sync, please restart bifrost", removeErr)
-		return fmt.Errorf("failed to remove provider from config: %w. Client and config may be out of sync, please restart bifrost", removeErr)
-	}
-	// The provider is gone from the config store from here on. Removing it from the config dropped
-	// it from the live store, and its budget and rate limit with it, so governance stops enforcing them.
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
 		if _, err := s.getGovernancePlugin(); err != nil {
-			if removeErr != nil {
-				return err // nothing was deleted here
-			}
 			return &lib.SavedNotAppliedError{Err: err}
 		}
 	}
-	if s.Config.ModelCatalog == nil {
-		return removeErr // no catalog means no cached pricing or live models to drop
-	}
-	s.Config.ModelCatalog.InvalidateLiveProvider(provider)
-	s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
-	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
-
-	return removeErr // lib.ErrNotFound when the store held no such provider
+	logger.Info("Removed provider: %s", provider)
+	return nil
 }
 
 // OnKeyAdded refreshes the keyconfig snapshot and fetches list-models for the
@@ -1252,8 +1300,10 @@ func (s *BifrostHTTPServer) OnKeyUpdated(ctx context.Context, provider schemas.M
 
 // OnKeyDeleted invalidates the deleted key's live entries and refreshes the
 // keyconfig. No list-models calls — the provider's remaining keys' cached
-// entries stay valid.
-func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
+// entries stay valid. holders are the virtual keys whose grants the delete took
+// away, which the delete re-read; their caches are evicted on every exit.
+func (s *BifrostHTTPServer) OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string, holders []livestore.Ref) error {
+	defer s.evictHolderCaches(holders)
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("model catalog not found")
 	}
@@ -2368,12 +2418,9 @@ func (s *BifrostHTTPServer) UpsertPricingOverride(ctx context.Context, override 
 	return nil
 }
 
-// DeletePricingOverride drops a deleted pricing override from memory, so the model catalog stops
-// pricing with it.
+// DeletePricingOverride drops a deleted pricing override from memory, with or without a model
+// catalog, which prices from the live store and so stops pricing with it.
 func (s *BifrostHTTPServer) DeletePricingOverride(ctx context.Context, id string) error {
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("pricing manager not found")
-	}
 	return s.removeRecord(ctx, livestore.KindPricingOverride, id)
 }
 
@@ -2827,13 +2874,20 @@ func (s *BifrostHTTPServer) UpdateAgentRegistration(ctx context.Context, name st
 	return s.agentGatewayManager.Update(ctx, name, req)
 }
 
-// DeleteAgentRegistration deletes a registration and retires its local runtime. It returns the
-// store's delete result, whose holders name the records that held a grant of the agent.
+// DeleteAgentRegistration deletes a registration, retires its local runtime, then drops the agent's
+// record and re-reads the delete's holders, the records that held a grant of the agent, in one
+// refresh (see removeAfterDelete). It returns the store's delete result; once the delete has
+// committed, a failed re-read is returned with it as a *lib.SavedNotAppliedError.
 func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	if s.agentGatewayManager == nil {
 		return schemas.DeleteResult{}, errAgentGatewayNotInitialized
 	}
-	return s.agentGatewayManager.Delete(ctx, name)
+	deleted, err := s.agentGatewayManager.Delete(ctx, name)
+	if err != nil {
+		return deleted, err
+	}
+	_, holders := lib.DeleteResultRefs(deleted)
+	return deleted, s.removeAfterDelete(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: name}}, holders)
 }
 
 // coreManagerStore hands the config store to the core agent and relay managers. Their store

@@ -112,6 +112,15 @@ func MCPUserDiscoveryID(d *MCPUserDiscovery) string { return d.ID }
 // MCPUserDiscoveryClientID is the MCP client a binding is on.
 func MCPUserDiscoveryClientID(d *MCPUserDiscovery) string { return d.MCPClientID }
 
+// MCPUserDiscoveryVirtualKeyID is the virtual key a vk-mode binding belongs to, "" for a binding of
+// another mode, so a key's removal removes its bindings with it.
+func MCPUserDiscoveryVirtualKeyID(d *MCPUserDiscovery) string {
+	if d.Mode != string(schemas.MCPAuthModeVK) {
+		return ""
+	}
+	return d.Identity
+}
+
 // callerModes are the auth modes that keep per-user discoveries.
 var callerModes = []string{string(schemas.MCPAuthModeUser), string(schemas.MCPAuthModeVK)}
 
@@ -182,6 +191,24 @@ func MCPUserDiscoveryIDsByClients(ctx context.Context, db *gorm.DB, clientIDs []
 	var rows []tables.TableMCPPerUserDiscovery
 	if err := db.WithContext(ctx).Select("auth_mode", "user_id", "virtual_key_id", "mcp_client_id").
 		Where(queryscope.InStrings(db, "mcp_client_id", clientIDs)).Where("auth_mode IN ?", callerModes).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for i := range rows {
+		if identity := rows[i].Identity(); identity != "" {
+			out = append(out, MCPUserDiscoveryKey(rows[i].AuthMode, identity, rows[i].MCPClientID))
+		}
+	}
+	return out, nil
+}
+
+// MCPUserDiscoveryIDsByVirtualKeys returns the keys of the vk-mode bindings of these virtual keys,
+// for a key's refresh, which reads the bindings themselves by key, in batches.
+func MCPUserDiscoveryIDsByVirtualKeys(ctx context.Context, db *gorm.DB, keyIDs []string) ([]string, error) {
+	var rows []tables.TableMCPPerUserDiscovery
+	if err := db.WithContext(ctx).Select("auth_mode", "user_id", "virtual_key_id", "mcp_client_id").
+		Where(queryscope.InStrings(db, "virtual_key_id", keyIDs)).Where("auth_mode = ?", string(schemas.MCPAuthModeVK)).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}

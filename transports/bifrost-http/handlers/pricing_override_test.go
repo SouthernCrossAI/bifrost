@@ -34,19 +34,25 @@ func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(conte
 func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	return nil, nil
 }
-func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
+
+// RemoveVirtualKey does nothing.
+func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string, schemas.DeleteResult) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	return nil, nil
 }
-func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
+
+// RemoveTeam does nothing.
+func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string, schemas.DeleteResult) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
-func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
+
+// RemoveCustomer does nothing.
+func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string, schemas.DeleteResult) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {

@@ -642,14 +642,18 @@ func TestAddMCPClient_OAuthUsesClientIDMetadataDocument(t *testing.T) {
 	}
 }
 
-// removeRecordingMCPManager records RemoveMCPClient calls; any other manager call panics.
+// removeRecordingMCPManager records RemoveMCPClient calls and the holders each is handed; any other
+// manager call panics.
 type removeRecordingMCPManager struct {
 	MCPManager
 	removed []string
+	holders []livestore.Ref
 }
 
-func (m *removeRecordingMCPManager) RemoveMCPClient(_ context.Context, id string) error {
+// RemoveMCPClient records the removal and its holders.
+func (m *removeRecordingMCPManager) RemoveMCPClient(_ context.Context, id string, holders []livestore.Ref) error {
 	m.removed = append(m.removed, id)
+	m.holders = append(m.holders, holders...)
 	return nil
 }
 
@@ -688,10 +692,11 @@ func TestDeleteMCPClient_UnknownIDIsNotFound(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
-// TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt pins that deleting a client reloads every virtual key
-// that granted it. The delete cascades over those grants in the store, but the keys cached in memory
-// kept them, so a client created again under the same client_id was granted to them once more.
-func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
+// TestDeleteMCPClient_HandsItsRemovalTheKeysThatGrantedIt pins that deleting a client hands its one
+// removal call every virtual key that granted it, as the delete's transaction found them, for memory
+// to re-read. The delete cascades over those grants in the store, but the keys cached in memory kept
+// them, so a client created again under the same client_id was granted to them once more.
+func TestDeleteMCPClient_HandsItsRemovalTheKeysThatGrantedIt(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := newRealOAuth2Store(t)
@@ -712,7 +717,8 @@ func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
 	}
 
 	governance := &reloadCountingGovernanceManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: &removeRecordingMCPManager{}, governanceManager: governance}
+	manager := &removeRecordingMCPManager{}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: manager, governanceManager: governance}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
 	reqCtx := initCtx(&req)
@@ -720,29 +726,24 @@ func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
 	h.deleteMCPClient(reqCtx)
 	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
 
-	var reloaded []string
-	for _, batch := range governance.reloadedBatches {
-		reloaded = append(reloaded, batch...)
+	var handed []string
+	for _, ref := range manager.holders {
+		assert.Equal(t, livestore.KindVirtualKey, ref.Kind)
+		handed = append(handed, ref.ID)
 	}
-	reloaded = append(reloaded, governance.reloaded...)
-	sort.Strings(reloaded)
-	assert.Equal(t, []string{"vk-grant-a", "vk-grant-b"}, reloaded, "exactly the keys that granted the client are reloaded")
+	sort.Strings(handed)
+	assert.Equal(t, []string{"vk-grant-a", "vk-grant-b"}, handed, "exactly the keys that granted the client are handed to the removal")
+	assert.Equal(t, []string{"mcp-delete-granted"}, manager.removed, "one removal call")
+	assert.Empty(t, governance.reloadedBatches, "no separate key reload")
+	assert.Empty(t, governance.reloaded, "no separate key reload")
 	remaining, err := store.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
 	require.NoError(t, err)
 	assert.Empty(t, remaining, "the grants are gone from the store, so the reload drops them from memory")
 }
 
-// grantReadFailingStore is a config store whose read of a client's virtual key grants fails.
-type grantReadFailingStore struct{ configstore.ConfigStore }
-
-// GetVirtualKeyMCPConfigsByMCPClientID always fails.
-func (grantReadFailingStore) GetVirtualKeyMCPConfigsByMCPClientID(context.Context, uint) ([]configtables.TableVirtualKeyMCPConfig, error) {
-	return nil, errors.New("database unavailable")
-}
-
-// TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead pins that a delete whose granting keys cannot
-// be read deletes nothing. It used to go ahead with no keys to reload: the grants left the store but
-// stayed cached on the keys, where they applied again to a client created later under the same id.
+// TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead pins that a delete whose transaction cannot
+// read the granting keys deletes nothing: the grants would leave the store but stay cached on the
+// keys, where they would apply again to a client created later under the same id.
 func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
@@ -754,7 +755,8 @@ func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
 	}))
 	mgr := &removeRecordingMCPManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: grantReadFailingStore{store}, ClientConfig: &configstore.ClientConfig{}}, manager: mgr, governanceManager: &reloadCountingGovernanceManager{}}
+	failTableReads(t, store.DB(), (configtables.TableVirtualKeyMCPConfig{}).TableName())
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: mgr, governanceManager: &reloadCountingGovernanceManager{}}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
 	reqCtx := initCtx(&req)
@@ -762,7 +764,8 @@ func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
 	h.deleteMCPClient(reqCtx)
 
 	assert.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
-	assert.Contains(t, string(reqCtx.Response.Body()), "nothing was deleted")
+	assert.NotContains(t, string(reqCtx.Response.Body()), "deleted in database", "a failed delete is not answered as saved")
+	assert.Empty(t, liveAuditChanges(reqCtx), "nothing was deleted, so nothing is recorded")
 	_, err := store.GetMCPClientByID(ctx, "mcp-delete-unread")
 	assert.NoError(t, err, "the client is still stored")
 	assert.Empty(t, mgr.removed, "the runtime client is untouched")

@@ -28,9 +28,6 @@ type RelaysHandler struct {
 	runtime *relay.Manager
 	manager RelayManager
 	config  *lib.Config
-	// governanceManager reloads every virtual key a relay delete took a grant from, as the Agent
-	// Gateway handler does for agent grants.
-	governanceManager GovernanceManager
 	// redactedKeysResolver resolves the virtual keys the filter data names, so a deleted key is
 	// dropped or labelled as the LLM logs filter data does; nil leaves the stored names as they are.
 	redactedKeysResolver RedactedKeysResolver
@@ -50,16 +47,16 @@ func (h *RelaysHandler) SetRedactedKeysResolver(resolver RedactedKeysResolver) {
 type RelayManager interface {
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
 	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
-	// DeleteRelay returns the store's delete result, whose holders name the virtual keys whose
-	// grants the delete took away. When the delete is saved but an in-memory follow-up fails, it
-	// returns that result with an error wrapping a *lib.SavedNotAppliedError, which the handler
-	// answers as a saved delete whose memory is stale.
+	// DeleteRelay deletes a relay, re-reads the delete's holders, the virtual keys whose grants it
+	// took away, and returns the store's delete result. When the delete is saved but memory cannot
+	// follow, it returns that result with an error wrapping a *lib.SavedNotAppliedError, which the
+	// handler answers as a saved delete whose memory is stale.
 	DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error)
 }
 
-// NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
-// governanceManager are required.
-func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
+// NewRelaysHandler builds the handler. runtime, manager and config (with its client config) are
+// required.
+func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config) (*RelaysHandler, error) {
 	if runtime == nil {
 		return nil, MissingDependency("relays", "runtime")
 	}
@@ -69,13 +66,10 @@ func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.
 	if config.ClientConfig == nil {
 		return nil, MissingDependency("relays", "config.ClientConfig")
 	}
-	if governanceManager == nil {
-		return nil, MissingDependency("relays", "governanceManager")
-	}
 	if manager == nil {
 		return nil, MissingDependency("relays", "manager")
 	}
-	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}, nil
+	return &RelaysHandler{runtime: runtime, manager: manager, config: config}, nil
 }
 
 // ReloadRelay brings the live relay named in line with its stored row. It is what another node
@@ -268,19 +262,16 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 		h.storeError(ctx, err)
 		return
 	}
-	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
-	deleted, err := h.manager.DeleteRelay(workCtx, name)
-	followUpErr := err
+	// The manager re-reads the keys whose cascade-deleted grants just disappeared, so they stop
+	// carrying them in memory.
+	_, err = h.manager.DeleteRelay(workCtx, name)
 	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.deleted", "relay", name, name, endpointView(previous), nil)
-	if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, recordIDsOfKind(deleted.Holders, configstore.RecordKindVirtualKey)); err != nil {
-		followUpErr = errors.Join(followUpErr, err)
-	}
-	if followUpErr != nil {
-		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, followUpErr)
+	if err != nil {
+		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, err)
 		SendReloadFailure(ctx, "Relay deleted")
 		return
 	}

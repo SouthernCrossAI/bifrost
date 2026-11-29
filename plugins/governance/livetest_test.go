@@ -271,7 +271,8 @@ func (h *liveHarness) putVirtualKey(vk *configstoreTables.TableVirtualKey) {
 // model configs, and removes its record.
 func (h *liveHarness) deleteVirtualKey(id string) {
 	h.t.Helper()
-	h.must(h.configStore.DeleteVirtualKey(h.ctx, id), "delete virtual key "+id)
+	_, err := h.configStore.DeleteVirtualKey(h.ctx, id)
+	h.must(err, "delete virtual key "+id)
 	h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: id, Remove: true})
 }
 

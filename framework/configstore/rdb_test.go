@@ -2255,7 +2255,7 @@ func TestDeleteVirtualKey(t *testing.T) {
 	err := store.CreateVirtualKey(ctx, vk)
 	require.NoError(t, err)
 
-	err = store.DeleteVirtualKey(ctx, "vk-delete")
+	_, err = store.DeleteVirtualKey(ctx, "vk-delete")
 	require.NoError(t, err)
 
 	_, err = store.GetVirtualKey(ctx, "vk-delete")
@@ -2279,12 +2279,12 @@ func TestDeleteVirtualKey_ClearsWarpVirtualKey(t *testing.T) {
 	}
 	require.NoError(t, store.UpsertWarpConfig(ctx, &tables.TableWarpConfig{Enabled: true, Provider: "openai", Model: "gpt-4o", VirtualKeyID: "vk-warp"}))
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-other"))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, "vk-other")))
 	config, err := store.GetWarpConfig(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "vk-warp", config.VirtualKeyID, "deleting another key leaves Warp's alone")
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-warp"))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, "vk-warp")))
 	config, err = store.GetWarpConfig(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, config.VirtualKeyID, "Warp must not keep naming a deleted key")
@@ -2318,7 +2318,7 @@ func TestDeleteVirtualKey_RevokesInboundVKGrants(t *testing.T) {
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(rt).Error)
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID)))
 
 	var got tables.TableOAuth2RefreshToken
 	require.NoError(t, store.DB().WithContext(ctx).First(&got, "id = ?", "rt-vk-grant").Error)
@@ -2362,7 +2362,7 @@ func TestDeleteVirtualKey_LogsGrantRevocationOnlyOnceCommitted(t *testing.T) {
 	// Inside a caller's transaction that rolls back: nothing is revoked and nothing is logged.
 	rollback := errors.New("caller rolls back")
 	err := store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID, tx))
+		require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID, tx)))
 		return rollback
 	})
 	require.ErrorIs(t, err, rollback)
@@ -2370,7 +2370,7 @@ func TestDeleteVirtualKey_LogsGrantRevocationOnlyOnceCommitted(t *testing.T) {
 	assert.Zero(t, revocationLogs(), "a rolled-back revocation must not be logged")
 
 	// On its own transaction the revocation commits and is logged once.
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID)))
 	assert.True(t, tokenRevoked())
 	assert.Equal(t, 1, revocationLogs())
 }
@@ -2411,7 +2411,7 @@ func TestDeleteVirtualKey_CleansUpScopedModelConfigs(t *testing.T) {
 	require.NoError(t, err)
 
 	// Deleting the VK must cascade-clean its scoped model config and owned budget/rate-limit.
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID)))
 
 	_, err = store.GetModelConfigByID(ctx, "mc-scoped")
 	assert.Error(t, err, "scoped model config should be deleted with the VK")
@@ -2469,7 +2469,7 @@ func TestDeleteVirtualKey_CleansUpMultiBudgetScopedModelConfigs(t *testing.T) {
 		}))
 	}
 
-	require.NoError(t, store.DeleteVirtualKey(ctx, vk.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, vk.ID)))
 
 	_, err := store.GetModelConfigByID(ctx, "mc-multibudget")
 	assert.Error(t, err, "scoped model config should be deleted with the VK")
@@ -6191,14 +6191,14 @@ func TestDeleteExpiredVirtualKey_RechecksEligibility(t *testing.T) {
 	}
 
 	for _, id := range []string{"vk-opted-out", "vk-extended", "vk-unset"} {
-		deleted, err := store.DeleteExpiredVirtualKey(ctx, id, now, false)
+		deleted, _, err := store.DeleteExpiredVirtualKey(ctx, id, now, false)
 		require.NoError(t, err)
 		assert.Nil(t, deleted, "%s no longer qualifies and must survive", id)
 		_, err = store.GetVirtualKey(ctx, id)
 		assert.NoError(t, err, "%s was deleted despite being ineligible", id)
 	}
 
-	deleted, err := store.DeleteExpiredVirtualKey(ctx, "vk-eligible", now, false)
+	deleted, _, err := store.DeleteExpiredVirtualKey(ctx, "vk-eligible", now, false)
 	require.NoError(t, err)
 	require.NotNil(t, deleted)
 	assert.Equal(t, "eligible", deleted.Name)
@@ -6208,7 +6208,7 @@ func TestDeleteExpiredVirtualKey_RechecksEligibility(t *testing.T) {
 	// The job scanned with the default on, but an admin turned it off before the delete:
 	// the unset key must follow the current default and survive.
 	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{DeleteExpiredVirtualKeys: false}))
-	deleted, err = store.DeleteExpiredVirtualKey(ctx, "vk-unset", now, true)
+	deleted, _, err = store.DeleteExpiredVirtualKey(ctx, "vk-unset", now, true)
 	require.NoError(t, err)
 	assert.Nil(t, deleted, "unset key was deleted after the client default was turned off")
 	_, err = store.GetVirtualKey(ctx, "vk-unset")
@@ -6216,11 +6216,11 @@ func TestDeleteExpiredVirtualKey_RechecksEligibility(t *testing.T) {
 
 	// An unset flag follows the client default when it is on.
 	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{DeleteExpiredVirtualKeys: true}))
-	deleted, err = store.DeleteExpiredVirtualKey(ctx, "vk-unset", now, true)
+	deleted, _, err = store.DeleteExpiredVirtualKey(ctx, "vk-unset", now, true)
 	require.NoError(t, err)
 	require.NotNil(t, deleted)
 
-	_, err = store.DeleteExpiredVirtualKey(ctx, "vk-missing", now, true)
+	_, _, err = store.DeleteExpiredVirtualKey(ctx, "vk-missing", now, true)
 	assert.ErrorIs(t, err, ErrNotFound)
 }
 
@@ -6943,7 +6943,7 @@ func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, "user-42", "github-prod", "t")))
 
 	// Deleting the virtual key removes the discoveries made with it and no other.
-	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-alpha"))
+	require.NoError(t, deleteErr(store.DeleteVirtualKey(ctx, "vk-alpha")))
 	got, err := store.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeVK, "vk-alpha", "github-prod")
 	require.NoError(t, err)
 	assert.Nil(t, got)

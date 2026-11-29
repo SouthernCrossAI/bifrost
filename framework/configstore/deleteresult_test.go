@@ -218,6 +218,24 @@ func deleteContractCases() []deleteContractCase {
 			want: schemas.DeleteResult{Holders: vkRefs("vk-1", "vk-2")},
 		},
 		{
+			name: "DeleteVirtualKey",
+			seed: func(t *testing.T, ctx context.Context, s *RDBConfigStore) {
+				seedVirtualKeys(t, ctx, s, "vk-1", "vk-2")
+			},
+			link: func(t *testing.T, db *gorm.DB) {
+				// A key-scoped model config goes with the key, and memory drops it with the key's
+				// record, so the result names no removed row for it.
+				createRows(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1")})
+			},
+			del: func(ctx context.Context, s *RDBConfigStore, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+				return s.DeleteVirtualKey(ctx, "vk-1", tx...)
+			},
+			missing: func(ctx context.Context, s *RDBConfigStore) (schemas.DeleteResult, error) {
+				return s.DeleteVirtualKey(ctx, "vk-missing")
+			},
+			want: schemas.DeleteResult{},
+		},
+		{
 			name: "DeleteTeam",
 			seed: func(t *testing.T, ctx context.Context, s *RDBConfigStore) {
 				require.NoError(t, s.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "one"}))
