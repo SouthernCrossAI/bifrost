@@ -151,7 +151,7 @@ var trafficSystemPrompt = strings.NewReplacer(
 // reads only: the default, and what a deployment gets while its Warp settings
 // allow no kind of change.
 const managementCapability = `- Reading a virtual key's budget, rate limit and allowed providers and models is in scope, through describe_virtual_key - answer those.
-- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listRoutingRules. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.
+- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listModelRouters. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.
 - ` + managementNotAllowed + `
 - ` + managementNever
 
@@ -188,7 +188,7 @@ func managementWriteCapabilityFor(kinds []string) string {
 	}
 	var b strings.Builder
 	b.WriteString("- Reading a virtual key's budget, rate limit and allowed providers and models is in scope, through describe_virtual_key - answer those.\n")
-	b.WriteString("- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listRoutingRules. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.\n")
+	b.WriteString("- Beyond traffic, you can read how this deployment is configured through its management tools - the ones named like getConfig, listProviders, listTeams or listModelRouters. They call Bifrost's own API as the person asking, so a call they are not allowed to make fails with HTTP 401 or 403: tell them they do not have access to that, and do not retry it.\n")
 	b.WriteString("- You can " + joinWords(can) + " things through the management tools that write, such as " + managementWriteExamples(allowed) + ". Calling one does not run it: it shows the person a confirmation card with the exact arguments and ends your turn. Fill every argument from what they told you or from what a tool returned - never invent an id, a name or a limit; ask instead. Call the tool directly rather than describing it first: the card is where they review it. If they confirm, your next turn starts with the call's result - report what changed, or why it failed. If they cancel, acknowledge it in one sentence and do nothing else.")
 	if allowed[schemas.WarpManagementUpdate] {
 		b.WriteString("\n- Before changing something, read what it is now - with the matching get or list tool, or describe_virtual_key for a virtual key - and change only what they asked. Leave out the fields you are not changing. A list you send, such as a virtual key's provider_configs, replaces the whole list, so include every entry they want to keep.")
@@ -206,7 +206,7 @@ func managementWriteCapabilityFor(kinds []string) string {
 // managementWriteExamples names a tool of each allowed kind the model can recognise.
 func managementWriteExamples(allowed map[string]bool) string {
 	var names []string
-	for kind, name := range map[string]string{schemas.WarpManagementCreate: "createVirtualKey", schemas.WarpManagementUpdate: "updateVirtualKey", schemas.WarpManagementDelete: "deleteRoutingRule"} {
+	for kind, name := range map[string]string{schemas.WarpManagementCreate: "createVirtualKey", schemas.WarpManagementUpdate: "updateVirtualKey", schemas.WarpManagementDelete: "deleteModelRouter"} {
 		if allowed[kind] {
 			names = append(names, name)
 		}
