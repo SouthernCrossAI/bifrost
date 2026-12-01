@@ -752,6 +752,12 @@ no `(Coverage Probe)` suffix, because their non-2xx outcome is itself the
 expected result. Keep this list in sync when adding to it:
 
 - `Get … (Before Create)` requests may answer 404 — the resource does not exist yet.
+- `Get Model Router (After Delete)` may answer 404 — the folder deleted the
+  router; the request's own test requires the 404.
+- The `… (Removed)` requests in `Routing - Removed Routing Rules and Complexity
+  Router APIs` may answer 410 — routing rules and the Complexity Router settings
+  became model routers, and each request's own test requires the 410 and a
+  message naming `/api/routing/model-routers`.
 - `Add / Reconnect / Update / Delete MCP Client` may answer 404 when the client
   was never added.
 - Plugin requests may answer 404 with a "plugin not found"/"failed to load"

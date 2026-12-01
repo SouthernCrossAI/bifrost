@@ -125,44 +125,26 @@ function test(name, fn) {
 
 const SPA_FALLBACK = "<!doctype html><html><body>bifrost</body></html>";
 
-// ── Governance - Complexity Analyzer / Update Complexity Analyzer Config ──────
-const complexityPrerequest = scriptFor(
-  "Governance - Complexity Analyzer / Update Complexity Analyzer Config",
-  "prerequest",
-);
+// ── Routing - Model Routers / Create Model Router ─────────────────────────────
+const routerCreatePrerequest = scriptFor("Routing - Model Routers / Create Model Router", "prerequest");
 
-test("complexity prerequest skips when the config variable was never captured", () => {
-  const ctx = run(complexityPrerequest, { variables: { complexity_config_json: "" } });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
-});
-
-test("complexity prerequest skips when the captured body is not JSON", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: { complexity_config_json: SPA_FALLBACK },
+test("model router create stamps a per-run id, name and priority into its body", () => {
+  const ctx = sandbox();
+  ctx.pm.request.body.raw = JSON.stringify({
+    name: "TestModelRouter",
+    mode: "conditional",
+    targets: [{ provider: "openai", weight: 1 }],
+    routing: { enabled: true, scope: "global", priority: 0 },
   });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
-});
-
-test("complexity prerequest skips when the config has no keywords object", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: { complexity_config_json: JSON.stringify({ tier_boundaries: {} }) },
-  });
-  assert.strictEqual(ctx.state.skipped, true, "expected skipRequest()");
-});
-
-test("complexity prerequest still injects e2eprobe into a valid config", () => {
-  const ctx = run(complexityPrerequest, {
-    variables: {
-      complexity_config_json: JSON.stringify({
-        tier_boundaries: { simple: 1 },
-        keywords: { simple_keywords: ["hi"] },
-      }),
-    },
-  });
-  assert.strictEqual(ctx.state.skipped, false, "should not skip a valid config");
+  // eslint-disable-next-line no-new-func
+  new Function("pm", routerCreatePrerequest)(ctx.pm);
   const body = JSON.parse(ctx.pm.request.body.raw);
-  assert.deepStrictEqual(body.keywords.simple_keywords, ["hi", "e2eprobe"]);
-  assert.deepStrictEqual(body.tier_boundaries, { simple: 1 });
+  assert.match(body.id, /^e2e-model-router-\d+$/);
+  assert.strictEqual(body.id, ctx.vars.router_id);
+  assert.strictEqual(body.name, ctx.vars.router_expected_name);
+  assert.match(body.name, /^TestModelRouter-\d+$/);
+  assert.strictEqual(body.routing.priority, Number(ctx.vars.router_priority));
+  assert.strictEqual(body.mode, "conditional");
 });
 
 // ── Skills / Upload Skill File ────────────────────────────────────────────────
@@ -614,12 +596,32 @@ test("before-create requests are allowed a 404", () => {
     "Get Customer (Before Create)",
     "Get Team (Before Create)",
     "Get Virtual Key (Before Create)",
-    "Get Routing Rule (Before Create)",
+    "Get Model Router (Before Create)",
     "Get Model Config (Before Create)",
     "Get Plugin (Before Create)",
   ]) {
     assert.strictEqual(runGate({ requestName: name, code: 404, body: "{}" }), true, name);
   }
+});
+
+test("a read of the model router the folder deleted is allowed a 404, and only that", () => {
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Delete)", code: 404, body: "{}" }), true);
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Delete)", code: 500, body: "{}" }), false);
+  assert.strictEqual(runGate({ requestName: "Get Model Router (After Create)", code: 404, body: "{}" }), false);
+});
+
+test("removed routing rule and Complexity Router routes are allowed a 410, and only those", () => {
+  for (const name of [
+    "Get Complexity Analyzer Config (Removed)",
+    "Update Complexity Analyzer Config (Removed)",
+    "Reset Complexity Analyzer Config (Removed)",
+    "List Routing Rules (Removed)",
+    "List Routing Rules on the Governance Path (Removed)",
+  ]) {
+    assert.strictEqual(runGate({ requestName: name, code: 410, body: "{}" }), true, name);
+    assert.strictEqual(runGate({ requestName: name, code: 404, body: "{}" }), false, `${name} on a 404`);
+  }
+  assert.strictEqual(runGate({ requestName: "List Model Routers", code: 410, body: "{}" }), false);
 });
 
 test("MCP client requests are allowed a 404", () => {
