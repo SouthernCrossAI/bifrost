@@ -1080,6 +1080,9 @@ type BifrostToGeminiStreamState struct {
 	// Tool call tracking (for FunctionCallArgumentsDone events that don't include Item)
 	ToolCallNames map[int]string // Maps output_index to tool name
 	ToolCallIDs   map[int]string // Maps output_index to tool call ID
+
+	StreamFunctionCallArguments bool                // the client asked for partialArgs (streamFunctionCallArguments)
+	streamedCalls               []*geminiEgressCall // calls not yet ended, in output order
 }
 
 // NewBifrostToGeminiStreamState creates a new state for Bifrost→Gemini streaming
@@ -1191,12 +1194,26 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		}
 
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		// For streaming, we'll accumulate these, but Gemini typically sends complete calls
-		// We'll return nil here and let the done event handle it
-		return nil
+		// A client that asked for partialArgs gets the arguments as they arrive. Otherwise
+		// Gemini sends complete calls, so the done event emits the whole call.
+		call := state.streamedCallAt(bifrostResp.OutputIndex)
+		if call == nil || bifrostResp.Delta == nil {
+			return nil
+		}
+		candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsDelta(call, *bifrostResp.Delta)...)
 
 	// Function call completed
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil {
+			args := ""
+			if bifrostResp.Arguments != nil {
+				args = *bifrostResp.Arguments
+			} else if bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, true)...)
+			break
+		}
 		// Handle arguments from either Item.ResponsesToolMessage or directly from Arguments field
 		var argsStr *string
 		var name *string
@@ -1304,12 +1321,32 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				state.ToolCallIDs[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.CallID
 			}
+			if state.StreamFunctionCallArguments {
+				var name, callID string
+				if bifrostResp.Item.ResponsesToolMessage.Name != nil {
+					name = *bifrostResp.Item.ResponsesToolMessage.Name
+				}
+				if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+					callID = *bifrostResp.Item.ResponsesToolMessage.CallID
+				}
+				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID)...)
+			}
 		}
 		// Fall through to the emptiness check below rather than returning unconditionally:
 		// this case builds reasoning/native parts above, and returning nil here discarded
 		// them, so thoughtSignatures never reached a /genai SSE client at all.
 
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil && bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil {
+			// A call that closes without arguments.done was cut off, unless the item says otherwise.
+			complete := bifrostResp.Item.Status == nil || *bifrostResp.Item.Status != "incomplete"
+			args := ""
+			if bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, complete)...)
+			break
+		}
 		if bifrostResp.Item == nil || bifrostResp.Item.Type == nil ||
 			*bifrostResp.Item.Type != schemas.ResponsesMessageTypeCodeInterpreterCall || bifrostResp.Item.ResponsesToolMessage == nil {
 			return nil
@@ -1433,6 +1470,7 @@ type GeminiResponsesStreamState struct {
 	ToolCallIDs         map[int]string // Maps output_index to tool call ID
 	ToolCallNames       map[int]string // Maps output_index to tool name
 	ToolArgumentBuffers map[int]string // Accumulates tool arguments as JSON
+	streamedCall        geminiStreamedCall
 
 	// ClientToolSearchName is the function a client tool_search went upstream as; the model's
 	// call to it streams as a client tool_search_call.
@@ -1544,6 +1582,7 @@ func ReleaseGeminiResponsesStreamState(state *GeminiResponsesStreamState) {
 
 func (state *GeminiResponsesStreamState) flush() {
 	state.ClientToolSearchName = ""
+	state.streamedCall.reset()
 	// Clear maps
 	if state.ItemIDs == nil {
 		state.ItemIDs = make(map[int]string)
@@ -1743,6 +1782,10 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 // processGeminiPart processes a single Gemini part and returns appropriate lifecycle events
 func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
 	var responses []*schemas.BifrostResponsesStreamResponse
+	if state.streamedCall.open && geminiPartEndsStreamedCall(part) {
+		responses = closeGeminiStreamedCall(state, true, sequenceNumber)
+		sequenceNumber += len(responses)
+	}
 
 	switch {
 	case part.Thought && part.Text != "":
@@ -1751,6 +1794,10 @@ func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNu
 	case part.Text != "" && !part.Thought:
 		// Regular text content
 		responses = append(responses, processGeminiTextPart(part, state, sequenceNumber)...)
+
+	case part.FunctionCall != nil && (state.streamedCall.open || isGeminiStreamedCallStart(part.FunctionCall)):
+		// Function call whose arguments Vertex streams
+		responses = append(responses, processGeminiStreamedFunctionCallPart(part, state, sequenceNumber)...)
 
 	case part.FunctionCall != nil:
 		// Function call
@@ -2679,6 +2726,10 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 		responses = append(responses, closeResponses...)
 	}
 
+	// Close a call whose arguments were still streaming: complete on a clean finish,
+	// incomplete when the turn was cut off.
+	responses = append(responses, closeGeminiStreamedCall(state, finishReason == FinishReasonStop, sequenceNumber+len(responses))...)
+
 	// Close any open tool calls
 	for outputIndex := range state.ToolArgumentBuffers {
 		itemID := state.ItemIDs[outputIndex]
@@ -3192,6 +3243,7 @@ func geminiContentsMissCallIDs(contents []Content) bool {
 func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.ResponsesMessage {
 	var messages []schemas.ResponsesMessage
 
+	contents = mergeGeminiStreamedCalls(contents)
 	pairer := newGeminiCallIDPairer(contents)
 
 	for _, content := range contents {

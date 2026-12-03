@@ -912,3 +912,57 @@ func TestGenAIGenerateContentNullEntriesDoNotPanic(t *testing.T) {
 		})
 	}
 }
+
+// TestGenAIStreamFunctionCallArgumentsFollowsTheClient pins that /genai streams function call
+// arguments as partialArgs only for a client that set streamFunctionCallArguments.
+func TestGenAIStreamFunctionCallArgumentsFollowsTheClient(t *testing.T) {
+	route := findGenAIRouteForTest(t, CreateGenAIRouteConfigs("/genai"), "/genai/v1beta/models/{model:*}", "POST")
+	require.NotNil(t, route.StreamConfig)
+	outputIndex := 0
+	events := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: &outputIndex, Item: &schemas.ResponsesMessage{
+			Type:                 new(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{Name: new("search"), CallID: new("call_1"), Arguments: new("")},
+		}},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, OutputIndex: &outputIndex, Delta: new(`{"q":"light`)},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, OutputIndex: &outputIndex, Delta: new(`house"}`)},
+		{Type: schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone, OutputIndex: &outputIndex, Arguments: new(`{"q":"lighthouse"}`)},
+	}
+	for _, tc := range []struct {
+		name       string
+		toolConfig string
+		wantPieces bool
+	}{
+		{"client did not ask", ``, false},
+		{"client said false", `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":false}}`, false},
+		{"client asked", `,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &gemini.GeminiGenerationRequest{}
+			require.NoError(t, sonic.Unmarshal([]byte(`{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]}]`+tc.toolConfig+`}`), req))
+			bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			converted, err := route.RequestConverter(bifrostCtx, req)
+			require.NoError(t, err)
+			require.NotNil(t, converted.ResponsesRequest)
+			var wire strings.Builder
+			for _, ev := range events {
+				_, chunk, err := route.StreamConfig.ResponsesStreamResponseConverter(bifrostCtx, ev)
+				require.NoError(t, err)
+				if chunk != nil {
+					body, err := sonic.Marshal(chunk)
+					require.NoError(t, err)
+					wire.Write(body)
+				}
+			}
+			if tc.wantPieces {
+				assert.Contains(t, wire.String(), `"partialArgs"`)
+				assert.Contains(t, wire.String(), `"functionCall":{}`)
+				assert.NotContains(t, wire.String(), `"args"`)
+			} else {
+				assert.NotContains(t, wire.String(), "partialArgs")
+				assert.NotContains(t, wire.String(), "willContinue")
+				assert.Contains(t, wire.String(), `"args":{"q":"lighthouse"}`)
+			}
+		})
+	}
+}

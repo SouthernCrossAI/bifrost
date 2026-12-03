@@ -149,6 +149,7 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 						ImageEditRequest: geminiReq.ToBifrostImageEditRequest(ctx),
 					}, nil
 				} else {
+					gemini.RecordStreamFunctionCallArguments(ctx, geminiReq)
 					return &schemas.BifrostRequest{
 						ResponsesRequest: geminiReq.ToBifrostResponsesRequest(ctx),
 					}, nil
@@ -283,6 +284,7 @@ func CreateGenAIRouteConfigs(pathPrefix string) []RouteConfig {
 					state = stateValue.(*gemini.BifrostToGeminiStreamState)
 				} else {
 					state = gemini.NewBifrostToGeminiStreamState()
+					state.StreamFunctionCallArguments = gemini.StreamFunctionCallArgumentsRequested(ctx)
 					ctx.SetValue(stateKey, state)
 				}
 
