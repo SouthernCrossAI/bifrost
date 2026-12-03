@@ -63,6 +63,7 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -498,6 +499,7 @@ const (
 // RouteConfig defines the configuration for a single route in an integration.
 // It specifies the path, method, and handlers for request/response conversion.
 type RouteConfig struct {
+	review                                 *safeguardReview                       // Set only on the per-request route copy.
 	Type                                   RouteConfigType                        // Type of the route
 	Path                                   string                                 // HTTP path pattern (e.g., "/openai/v1/chat/completions")
 	Method                                 string                                 // HTTP method (POST, GET, PUT, DELETE)
@@ -764,8 +766,9 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 // 4. Execute the request through Bifrost (streaming or non-streaming)
 // 5. Execute post-callback (if configured) for response modification
 // 6. Convert and send the response using the configured response converter
-func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandler {
+func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
+		config := route
 		method := string(ctx.Method())
 
 		// Parse request body into the integration-specific request type
@@ -773,7 +776,16 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 		req := config.GetRequestTypeInstance(ctx)
 		var rawBody []byte
 
-		// Execute the request through Bifrost
+		// Consume the gateway-only header before collecting headers for upstream forwarding.
+		var classifierHeaders [3]string
+		if _, ok := req.(*anthropic.AnthropicMessageRequest); ok && config.ResponsesResponseConverter != nil {
+			for i, key := range [...]string{safeguardHeader, "x-bf-safeguard-stage1-classifier", "x-bf-safeguard-stage2-classifier"} {
+				if value := ctx.Request.Header.Peek(key); value != nil {
+					classifierHeaders[i] = string(value)
+					ctx.Request.Header.Del(key)
+				}
+			}
+		}
 		bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 		// Centralized cleanup. The streaming branch below transfers ownership via
 		// streamingOwnsCancel because its producer goroutine outlives this lambda.
@@ -851,6 +863,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 					}
 				}
 			}
+		}
+
+		if msg, ok := req.(*anthropic.AnthropicMessageRequest); ok && len(msg.Safeguards) > 0 && config.ResponsesResponseConverter != nil {
+			config.review = newSafeguardReview(msg, classifierHeaders, g)
 		}
 
 		// Execute pre-request callback if configured
@@ -978,6 +994,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostError(nil, "invalid request"))
 			return
 		}
+		if config.review != nil && bifrostReq.ResponsesRequest != nil {
+			bifrostReq.ResponsesRequest.GatewaySafeguardReview = true
+			bifrostReq.ResponsesRequest.GatewaySafeguardLog = config.review.log.subscribe
+		}
 		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && sendRawRequestBody {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
 		}
@@ -994,6 +1014,10 @@ func (g *GenericRouter) createHandler(config RouteConfig) fasthttp.RequestHandle
 			return
 		}
 
+		if config.review != nil {
+			originalCancel := cancel
+			cancel = func() { config.review.log.finish(nil); originalCancel() }
+		}
 		// Check if streaming is requested
 		isStreaming := false
 		if streamingReq, ok := req.(StreamingRequest); ok {
@@ -1203,6 +1227,9 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 		// Convert Bifrost response to integration-specific format and send
 		response, err = config.ResponsesResponseConverter(bifrostCtx, responsesResponseForConverter(bifrostCtx, responsesResponse))
 		bifrostExtraFields = responsesResponse.ExtraFields
+		if err == nil && config.review != nil && config.review.activate(bifrostCtx, bifrostExtraFields) {
+			response, err = config.review.unary(bifrostCtx, response)
+		}
 	case bifrostReq.EmbeddingRequest != nil:
 		embeddingResponse, bifrostErr := g.client.EmbeddingRequest(bifrostCtx, bifrostReq.EmbeddingRequest)
 		if bifrostErr != nil {
@@ -1911,11 +1938,37 @@ func (g *GenericRouter) handleAsyncCreate(
 	// It returns the raw typed Bifrost response (NOT provider-converted).
 	// The response converter is applied at retrieval time via handleAsyncRetrieve.
 	operation := func(bgCtx *schemas.BifrostContext) (interface{}, *schemas.BifrostError) {
+		if config.review != nil {
+			defer config.review.log.finish(nil)
+		}
 		switch {
 		case bifrostReq.ChatRequest != nil:
 			return g.client.ChatCompletionRequest(bgCtx, bifrostReq.ChatRequest)
 		case bifrostReq.ResponsesRequest != nil:
-			return g.client.ResponsesRequest(bgCtx, bifrostReq.ResponsesRequest)
+			resp, err := g.client.ResponsesRequest(bgCtx, bifrostReq.ResponsesRequest)
+			if err != nil || resp == nil || config.review == nil || !config.review.activate(bgCtx, resp.ExtraFields) {
+				return resp, err
+			}
+			converted, convErr := config.ResponsesResponseConverter(bgCtx, resp)
+			if convErr != nil {
+				return nil, newBifrostError(convErr, "safeguard response conversion failed")
+			}
+			body, convErr := reviewJSON(converted)
+			if convErr != nil {
+				return nil, newBifrostError(convErr, "safeguard response serialization failed")
+			}
+			results, convErr := config.review.unaryResults(bgCtx, body)
+			if convErr != nil {
+				return nil, newBifrostError(convErr, "safeguard review failed")
+			}
+			if results != nil {
+				reviewed := *resp
+				reviewed.SafeguardResults = results
+				// Retrieval re-renders the message. Its raw upstream copy predates review.
+				reviewed.ExtraFields.RawResponse = nil
+				return &reviewed, nil
+			}
+			return resp, nil
 		default:
 			return nil, newBifrostError(nil, "unsupported request type for async execution")
 		}
@@ -3173,7 +3226,47 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 		}
 
 		// Process streaming responses
-		for chunk := range streamChan {
+		var reviewStream *safeguardStream
+		reviewChecked := false
+		// Keep draining the provider while reviews run, including when the generation
+		// and classifier share a single worker. Only the final verdict waits.
+		chunks := streamChan
+		var completed <-chan reviewResults
+		for chunks != nil || completed != nil {
+			var chunk *schemas.BifrostStreamChunk
+			if reviewStream == nil {
+				var ok bool
+				chunk, ok = <-chunks
+				if !ok {
+					break
+				}
+			} else {
+				select {
+				case <-bifrostCtx.Done():
+					return
+				case <-reader.Closed():
+					cancel()
+					return
+				case verdicts := <-completed:
+					if err := reviewStream.settled(verdicts); err != nil {
+						cancel()
+						return
+					}
+					completed = reviewStream.complete
+					continue
+				case item, ok := <-chunks:
+					if !ok {
+						chunks = nil
+						if !reviewStream.terminal {
+							sendConvertedStreamError(newBifrostError(nil, "incomplete safeguard stream"))
+							cancel()
+							return
+						}
+						continue
+					}
+					chunk = item
+				}
+			}
 			if chunk == nil {
 				continue
 			}
@@ -3307,6 +3400,26 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 						return
 					}
 					// Log ordinary conversion errors and continue processing subsequent chunks.
+					continue
+				}
+
+				if !reviewChecked && config.review != nil && chunk.BifrostResponsesStreamResponse != nil {
+					reviewChecked = true
+					if config.review.activate(bifrostCtx, chunk.BifrostResponsesStreamResponse.ExtraFields) {
+						reviewStream = newSafeguardStream(config.review, bifrostCtx, reader.SendEvent)
+						defer func() {
+							cancel()
+							reviewStream.wait()
+						}()
+					}
+				}
+				if reviewStream != nil {
+					if err := reviewStream.converted(eventType, convertedResponse, stripExtraFields); err != nil {
+						sendConvertedStreamError(newBifrostError(err, "safeguard stream failed"))
+						cancel()
+						return
+					}
+					completed = reviewStream.complete
 					continue
 				}
 

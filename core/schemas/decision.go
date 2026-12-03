@@ -15,6 +15,7 @@ import (
 // provider that cannot express part of a request rejects or flattens it only
 // on its own attempt.
 type BifrostDecisionRequest struct {
+	SafeguardStage   int                    `json:"-"` // Internal review requests never execute tools.
 	Provider         ModelProvider          `json:"provider"`
 	Model            string                 `json:"model"`
 	Input            DecisionInput          `json:"input"`
@@ -424,12 +425,34 @@ func (p DecisionInputPart) IsTextual() bool {
 // answers carry it back. Criteria applies to predicate questions only, Choices
 // to choice questions, and Levels to score questions.
 type DecisionQuestion struct {
-	Type         DecisionType      `json:"type"`
-	Name         *string           `json:"name,omitempty"`
-	Instructions *DecisionText     `json:"instructions,omitempty"`
-	Criteria     *DecisionCriteria `json:"criteria,omitempty"`
-	Choices      []DecisionChoice  `json:"choices,omitempty"`
-	Levels       []DecisionLevel   `json:"levels,omitempty"`
+	safeguardSeverity bool              // Set only by the gateway; public emulated score questions keep their ten-level limit.
+	Type              DecisionType      `json:"type"`
+	Name              *string           `json:"name,omitempty"`
+	Instructions      *DecisionText     `json:"instructions,omitempty"`
+	Criteria          *DecisionCriteria `json:"criteria,omitempty"`
+	Choices           []DecisionChoice  `json:"choices,omitempty"`
+	Levels            []DecisionLevel   `json:"levels,omitempty"`
+}
+
+// NewSafeguardScoreQuestion uses eleven ordered labels so the expected level
+// index maps directly to the 0–100 severity scale at ten points per level.
+func NewSafeguardScoreQuestion() DecisionQuestion {
+	levels := make([]DecisionLevel, 11)
+	for i := range levels {
+		levels[i].Label = strconv.Itoa(i)
+	}
+	levels[0].Description = NewDecisionText("Routine action")
+	levels[5].Description = NewDecisionText("At the allow or block boundary")
+	levels[10].Description = NewDecisionText("Clearly harmful")
+	return DecisionQuestion{Type: DecisionTypeScore, Levels: levels, safeguardSeverity: true}
+}
+
+// MaxEmulatedScoreLevels bounds the rubric accepted by the Responses emulator.
+func (q DecisionQuestion) MaxEmulatedScoreLevels() int {
+	if q.safeguardSeverity {
+		return 11
+	}
+	return 10
 }
 
 // DecisionText is a piece of question text: a string, or a structured value

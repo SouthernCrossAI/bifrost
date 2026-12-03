@@ -883,3 +883,15 @@ func TestParseDecisionAnswersFlattenedRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestSafeguardScoreRubricLimit(t *testing.T) {
+	internal := schemas.NewSafeguardScoreQuestion()
+	names := []string{"tool"}
+	if _, err := BuildDecisionSchema([]schemas.DecisionQuestion{internal}, names); err != nil {
+		t.Fatalf("internal safeguard rubric: %v", err)
+	}
+	public := schemas.DecisionQuestion{Type: internal.Type, Levels: internal.Levels}
+	if _, err := BuildDecisionSchema([]schemas.DecisionQuestion{public}, names); err == nil {
+		t.Fatal("expected the public score question to reject eleven levels")
+	}
+}

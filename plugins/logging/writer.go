@@ -932,6 +932,16 @@ func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry 
 	if p.closed.Load() {
 		return
 	}
+	if subscribe := entry.SafeguardLog; subscribe != nil {
+		entry.SafeguardLog = nil
+		subscribe(func(outcomes map[string]string) {
+			if outcomes != nil {
+				entry.MetadataParsed = addSafeguardOutcomes(entry.MetadataParsed, outcomes)
+			}
+			p.enqueueLogEntry(entry, callback)
+		})
+		return
+	}
 	// A row whose output-monitor guardrail result is still pending is written
 	// once that result lands (holdForDeferredGuardrail). The result is taken off
 	// the row here, so the row passes straight through when it comes back.

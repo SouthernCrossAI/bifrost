@@ -5,6 +5,7 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -1239,6 +1240,7 @@ type LogMessage struct {
 
 // InitialLogData contains data for initial log entry creation
 type InitialLogData struct {
+	safeguardLog           func(func(map[string]string))
 	Status                 string
 	Provider               string
 	Model                  string
@@ -2097,6 +2099,20 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Capture configured logging headers and x-bf-lh-* headers into metadata first
 	initialData.Metadata = mergeVirtualKeyMetadata(mergeRealtimeMetadata(p.captureLoggingHeaders(ctx), ctx), ctx)
 
+	if req.ResponsesRequest != nil && req.ResponsesRequest.GatewaySafeguardReview {
+		if initialData.Metadata == nil {
+			initialData.Metadata = make(map[string]interface{})
+		}
+		initialData.Metadata["safeguards_requested"] = true
+		initialData.safeguardLog = req.ResponsesRequest.GatewaySafeguardLog
+	}
+	if stage := req.SafeguardStage(); stage != 0 {
+		if initialData.Metadata == nil {
+			initialData.Metadata = make(map[string]interface{})
+		}
+		initialData.Metadata["purpose"] = "safeguard_classifier"
+		initialData.Metadata["safeguard_stage"] = stage
+	}
 	// System entries are set after so they take precedence over dynamic header values
 	if isAsync, ok := ctx.Value(schemas.BifrostIsAsyncRequest).(bool); ok && isAsync {
 		if initialData.Metadata == nil {
@@ -2531,6 +2547,15 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 	applyGrantAttribution(ctx, entry)
 	entry.MetadataParsed = pending.InitialData.Metadata
+	if bifrostErr == nil && pending.InitialData.safeguardLog != nil {
+		entry.SafeguardLog = pending.InitialData.safeguardLog
+	}
+	if outcomes, available := nativeSafeguardOutcomes(result); outcomes != nil {
+		entry.MetadataParsed = addSafeguardOutcomes(entry.MetadataParsed, outcomes)
+		if !available {
+			entry.MetadataParsed["safeguard_outcome"] = "unavailable"
+		}
+	}
 	entry.MetadataParsed = mergeRealtimeMetadata(entry.MetadataParsed, ctx)
 	entry.MetadataParsed = mergeLoadBalancerMetadata(entry.MetadataParsed, ctx)
 	// Merged again here, not only in PreLLMHook: on the passthrough path governance stamps the key
@@ -4164,4 +4189,69 @@ func largePayloadRequestThreshold(ctx *schemas.BifrostContext) int64 {
 	}
 	reqThreshold, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadRequestThreshold).(int64)
 	return reqThreshold
+}
+
+// nativeSafeguardOutcome records only the verdict category, including when content logging is disabled.
+func nativeSafeguardOutcomes(result *schemas.BifrostResponse) (map[string]string, bool) {
+	if result == nil {
+		return nil, false
+	}
+	var raw json.RawMessage
+	if r := result.ResponsesResponse; r != nil {
+		raw = r.SafeguardResults
+	}
+	if r := result.ResponsesStreamResponse; r != nil {
+		raw = r.SafeguardResults
+		if len(raw) == 0 && r.Response != nil {
+			raw = r.Response.SafeguardResults
+		}
+	}
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var checks []struct {
+		Type   string
+		Status struct {
+			Type     string
+			ToolUses map[string]struct{ Type, Outcome string } `json:"tool_uses"`
+		}
+	}
+	if json.Unmarshal(raw, &checks) != nil {
+		return nil, false
+	}
+	for _, check := range checks {
+		if check.Type == "dangerous_tool_use" {
+			out := make(map[string]string, len(check.Status.ToolUses))
+			for id, v := range check.Status.ToolUses {
+				if v.Outcome != "" {
+					out[id] = v.Outcome
+				} else {
+					out[id] = v.Type
+				}
+			}
+			return out, check.Status.Type == "available"
+		}
+	}
+	return nil, false
+}
+func addSafeguardOutcomes(metadata map[string]interface{}, outcomes map[string]string) map[string]interface{} {
+	if metadata == nil {
+		metadata = make(map[string]interface{})
+	}
+	metadata["safeguard_tool_uses"] = outcomes
+	if len(outcomes) == 0 {
+		return metadata
+	}
+	overall := "not_flagged"
+	for _, v := range outcomes {
+		if v == "flagged" {
+			overall = v
+			break
+		}
+		if v != "not_flagged" {
+			overall = "unavailable"
+		}
+	}
+	metadata["safeguard_outcome"] = overall
+	return metadata
 }

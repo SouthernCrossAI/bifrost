@@ -15,11 +15,11 @@ import (
 
 // scoreLevelDescriptions returns a score question's level descriptions, each
 // label folded in (see schemas.DecisionLevel.LabelledDescription). The shared
-// decision contract requires 2-10 levels; fewer or more are rejected so an
-// emulated score is never generated or accepted without a rubric.
+// decision contract normally requires 2-10 levels. Gateway severity uses 11. An
+// emulated score always requires a rubric.
 func scoreLevelDescriptions(question schemas.DecisionQuestion) ([]any, error) {
-	if len(question.Levels) < 2 || len(question.Levels) > 10 {
-		return nil, fmt.Errorf("score criteria must have 2-10 levels, got %d", len(question.Levels))
+	if len(question.Levels) < 2 || len(question.Levels) > question.MaxEmulatedScoreLevels() {
+		return nil, fmt.Errorf("score criteria must have 2-%d levels, got %d", question.MaxEmulatedScoreLevels(), len(question.Levels))
 	}
 	levels := make([]any, len(question.Levels))
 	for i, level := range question.Levels {
