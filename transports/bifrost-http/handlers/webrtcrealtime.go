@@ -349,6 +349,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// Normal inference computes this inside bifrost.executeRequest, which is bypassed
 	// for realtime WebRTC connections.
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
@@ -794,6 +795,8 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyDisableContentLogging,
 		schemas.BifrostContextKeyCaptureRawRequest,
 		schemas.BifrostContextKeyCaptureRawResponse,
+		schemas.BifrostContextKeyCaptureRawRequestOnError,
+		schemas.BifrostContextKeyCaptureRawResponseOnError,
 		schemas.BifrostContextKeyDropRawRequestFromClient,
 		schemas.BifrostContextKeyDropRawResponseFromClient,
 	} {

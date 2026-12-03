@@ -3100,7 +3100,7 @@ func EnrichError(
 		SetErrorLatency(bifrostErr, latency[0])
 	}
 
-	if ShouldSendBackRawRequest(ctx, sendBackRawRequest) && len(requestBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
 		// Store as json.RawMessage to preserve exact JSON bytes (including key ordering).
 		// Compact to remove insignificant whitespace that would break SSE framing.
 		bifrostErr.ExtraFields.RawRequest = compactRawJSON(requestBody)
@@ -3108,7 +3108,7 @@ func EnrichError(
 		bifrostErr.ExtraFields.RawRequest = nil
 	}
 
-	if ShouldSendBackRawResponse(ctx, sendBackRawResponse) {
+	if ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 		if len(responseBody) > 0 {
 			bifrostErr.ExtraFields.RawResponse = compactRawJSON(responseBody)
 		}
@@ -3691,6 +3691,24 @@ func ShouldSendBackRawResponse(ctx context.Context, defaultSendBackRawResponse b
 		return capture
 	}
 	return defaultSendBackRawResponse
+}
+
+// ShouldCaptureRawRequestOnError is ShouldSendBackRawRequest for error paths: it also
+// captures when raw_request_response_mode is errors_only.
+func ShouldCaptureRawRequestOnError(ctx context.Context, defaultSendBackRawRequest bool) bool {
+	if onError, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawRequestOnError).(bool); onError {
+		return true
+	}
+	return ShouldSendBackRawRequest(ctx, defaultSendBackRawRequest)
+}
+
+// ShouldCaptureRawResponseOnError is ShouldSendBackRawResponse for error paths: it also
+// captures when raw_request_response_mode is errors_only.
+func ShouldCaptureRawResponseOnError(ctx context.Context, defaultSendBackRawResponse bool) bool {
+	if onError, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawResponseOnError).(bool); onError {
+		return true
+	}
+	return ShouldSendBackRawResponse(ctx, defaultSendBackRawResponse)
 }
 
 // ResponsesStreamRawIndex picks the one response of a provider event's Responses expansion that carries the event's
@@ -4470,7 +4488,7 @@ func HandleStreamCancellation(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		cancelErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4564,7 +4582,7 @@ func HandleStreamTimeout(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		timeoutErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4601,7 +4619,7 @@ func ProcessAndSendNonSSEStreamError(
 			Error:   err,
 		},
 	}
-	if len(info.Sample) > 0 && ShouldSendBackRawResponse(ctx, false) {
+	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
 	attachBilledUsageFromContext(ctx, bifrostError)
@@ -4686,7 +4704,7 @@ func SendStreamTruncatedError(
 
 	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 

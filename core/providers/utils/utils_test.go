@@ -279,6 +279,37 @@ func TestEnrichError_DoesNotSetLatencyWithoutExplicitValue(t *testing.T) {
 
 // TestEnrichError_RespectsFlags verifies that EnrichError respects
 // sendBackRawRequest and sendBackRawResponse flags
+// TestEnrichError_ErrorsOnlyMode pins that the on-error signals attach raw bodies to a failure
+// while the success-path capture checks stay off.
+func TestEnrichError_ErrorsOnlyMode(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequestOnError, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponseOnError, true)
+
+	if ShouldSendBackRawRequest(ctx, true) || ShouldSendBackRawResponse(ctx, true) {
+		t.Fatal("success-path capture is on, want off in errors_only mode")
+	}
+
+	bifrostErr := EnrichError(ctx, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error"}},
+		[]byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if got, _ := bifrostErr.ExtraFields.RawRequest.(json.RawMessage); string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %s, want the compacted request body", got)
+	}
+	if got, _ := bifrostErr.ExtraFields.RawResponse.(json.RawMessage); string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %s, want the compacted error body", got)
+	}
+
+	// With the on-error signals off, the same call strips both sides.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequestOnError, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponseOnError, false)
+	bifrostErr = EnrichError(ctx, bifrostErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if bifrostErr.ExtraFields.RawRequest != nil || bifrostErr.ExtraFields.RawResponse != nil {
+		t.Errorf("raw fields kept with every signal off: %v / %v", bifrostErr.ExtraFields.RawRequest, bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_RespectsFlags(t *testing.T) {
 	tests := []struct {
 		name                string

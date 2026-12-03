@@ -2013,6 +2013,12 @@
                 "type": "boolean",
                 "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
               },
+              "raw_request_response_mode": {
+                "type": "string",
+                "enum": ["all", "errors_only"],
+                "default": "all",
+                "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+              },
               "network_config": {
                 "$ref": "#/$defs/network_config"
               },
@@ -9947,6 +9953,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -9997,6 +10009,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10049,6 +10067,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10099,6 +10123,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10151,6 +10181,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10201,6 +10237,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10253,6 +10295,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10303,6 +10351,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10355,6 +10409,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10405,6 +10465,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10457,6 +10523,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10504,6 +10576,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10553,6 +10631,12 @@
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
         },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
+        },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
         },
@@ -10600,6 +10684,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
@@ -10651,6 +10741,12 @@
         "ignore_provider_cost": {
           "type": "boolean",
           "description": "Ignore the provider-reported usage.cost and calculate cost from Bifrost's model pricing and pricing overrides (default: false)"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to. 'all' (default) covers every request; 'errors_only' covers only requests that reached the provider and failed; a request that asks for raw data through a per-request override still receives it on success."
         },
         "injected_tools": {
           "$ref": "#/$defs/injected_tools"
