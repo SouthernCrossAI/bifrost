@@ -216,6 +216,7 @@
           ],
           "description": "Controls behavior when an inference request carries both an IDP access token (Authorization: Bearer <jwt>) and a virtual key (x-bf-vk header). 'error' rejects with 400. 'prefer_vk' drops the IDP token and authenticates via the VK. 'prefer_idp' (default) uses the IDP token for identity."
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "extra_fields_placement": {
           "type": "string",
           "enum": [
@@ -8271,18 +8272,22 @@
       ],
       "additionalProperties": false
     },
-    "complexity_llm_config": {
+    "provider_model": {
       "type": "object",
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1, "description": "Full model ID on the selected provider, including any namespace."}
+      }
+    },
+    "complexity_llm_config": {
+      "allOf": [{"$ref": "#/$defs/provider_model"}],
       "description": "Chat-completion (LLM) classifier settings. Used as the primary classifier when classifier is 'llm', and as the fallback when complexity_semantic_config.fallback selects 'llm', where it runs only after semantic classification produces no tier. Otherwise the block is kept but not used. Tier names (SIMPLE, MEDIUM, COMPLEX) and the response format are fixed: the gateway always appends a non-editable reinforcement stating them.",
       "properties": {
         "provider": {
-          "type": "string",
-          "minLength": 1,
           "description": "Provider used to run the classification chat completion"
         },
         "model": {
-          "type": "string",
-          "minLength": 1,
           "description": "Chat model asked to name the tier. Every classification it makes waits on one completion from this model, so pick a small, fast one."
         },
         "timeout": {
@@ -8315,10 +8320,6 @@
           "description": "Record classification completion cost against governance budgets (record-only, never enforced; default: false)"
         }
       },
-      "required": [
-        "provider",
-        "model"
-      ],
       "additionalProperties": false
     },
     "auth_config": {
@@ -8615,6 +8616,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "safeguard_model": {
+      "allOf": [{"$ref": "#/$defs/provider_model"}],
+      "properties": {
+        "provider": {"pattern": "^[^/\\s]+$"},
+        "model": {"pattern": "^\\S+$"}
+      },
+      "additionalProperties": false
+    },
+    "safeguards_classifier": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "allOf": [
+        {"anyOf": [{"required": ["classifier"]}, {"required": ["classifier_model"]}, {"required": ["stage1_model"]}]},
+        {"anyOf": [{"required": ["reviewer"]}, {"required": ["reviewer_model"]}, {"required": ["stage2_model"]}]}
+      ],
+      "properties": {
+        "classifier": {"$ref": "#/$defs/safeguard_model"},
+        "classifier_model": {"deprecated": true, "type": "string", "pattern": "^[^/\\s]+/[^\\s]+$"},
+        "reviewer": {"$ref": "#/$defs/safeguard_model"},
+        "reviewer_model": {"deprecated": true, "type": "string", "pattern": "^[^/\\s]+/[^\\s]+$"},
+        "stage1_model": {"deprecated": true, "type": "string", "pattern": "^[^/\\s]+/[^\\s]+$"},
+        "stage2_model": {"deprecated": true, "type": "string", "pattern": "^[^/\\s]+/[^\\s]+$"}
+      }
     },
     "prompt_cache": {
       "type": "object",
@@ -9819,6 +9844,7 @@
         "openai_config": {
           "$ref": "#/$defs/openai_config"
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "prompt_cache": {
           "$ref": "#/$defs/prompt_cache"
         },

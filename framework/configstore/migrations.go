@@ -617,6 +617,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
 	{IDs: []string{"add_warp_virtual_key_id_column"}, run: migrationAddWarpVirtualKeyIDColumn},
 	{IDs: []string{"add_client_config_mcp_oauth_client_identity_columns"}, run: migrationAddClientConfigMCPOAuthClientIdentityColumns},
+	{IDs: []string{"add_client_config_safeguards_classifier_column"}, run: migrationAddClientConfigSafeguardsClassifierColumn},
+	{IDs: []string{"two_stage_safeguards_classifiers"}, run: migrateTwoStageSafeguardsClassifiers},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18000,4 +18002,61 @@ func migrationAddWarpVirtualKeyIDColumn(ctx context.Context, db *gorm.DB, logger
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableWarpConfig{}, "virtual_key_id")
 		},
 	})
+}
+
+func migrationAddClientConfigSafeguardsClassifierColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_client_config_safeguards_classifier_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+func migrateTwoStageSafeguardsClassifiers(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	m := migrator.New(db.WithContext(ctx), migrator.DefaultOptions, []*migrator.Migration{{ID: "two_stage_safeguards_classifiers", Migrate: func(tx *gorm.DB) error {
+		if err := addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "safeguards_classifier"); err != nil {
+			return err
+		}
+		// A gateway running the first draft stored a plain provider/model in this column.
+		var rows []struct {
+			ID                   uint
+			SafeguardsClassifier string
+		}
+		table := tables.TableClientConfig{}.TableName()
+		if err := tx.Table(table).Select("id, safeguards_classifier").Where("safeguards_classifier IS NOT NULL").Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var encoded any
+			if row.SafeguardsClassifier != "" {
+				if strings.HasPrefix(row.SafeguardsClassifier, "{") {
+					continue
+				}
+				target := schemas.ParseQualifiedModel(row.SafeguardsClassifier)
+				data, err := json.Marshal(schemas.SafeguardsClassifier{Classifier: target, Reviewer: target})
+				if err != nil {
+					return err
+				}
+				encoded = string(data)
+			}
+			if err := tx.Table(table).Where("id = ?", row.ID).UpdateColumn("safeguards_classifier", encoded).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}}})
+	return m.Migrate()
 }

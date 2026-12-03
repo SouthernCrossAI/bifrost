@@ -3039,3 +3039,66 @@ func SameBaseModel(a, b string) bool {
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
 }
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header or legacy config value.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.ContainsAny(string(m.Provider), "/ \t\r\n") && !strings.ContainsAny(m.Model, " \t\r\n")
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON also reads the qualified strings used by older configurations.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		Classifier      *ProviderModel `json:"classifier"`
+		Reviewer        *ProviderModel `json:"reviewer"`
+		ClassifierModel *string        `json:"classifier_model"`
+		ReviewerModel   *string        `json:"reviewer_model"`
+		Stage1Model     string         `json:"stage1_model"`
+		Stage2Model     string         `json:"stage2_model"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	resolve := func(target *ProviderModel, qualified *string, numbered string) ProviderModel {
+		if target != nil {
+			return *target
+		}
+		if qualified != nil {
+			return ParseQualifiedModel(*qualified)
+		}
+		return ParseQualifiedModel(numbered)
+	}
+	pair := SafeguardsClassifier{
+		Classifier: resolve(decoded.Classifier, decoded.ClassifierModel, decoded.Stage1Model),
+		Reviewer:   resolve(decoded.Reviewer, decoded.ReviewerModel, decoded.Stage2Model),
+	}
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
+}

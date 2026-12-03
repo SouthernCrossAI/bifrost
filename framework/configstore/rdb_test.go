@@ -7693,3 +7693,32 @@ func TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite(t *testing.T) {
 	require.NotNil(t, moved.BusinessUnitID)
 	assert.Equal(t, other, *moved.BusinessUnitID)
 }
+func TestProviderSafeguardsClassifierRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	pair := &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "quick"}, Reviewer: schemas.ProviderModel{Provider: "anthropic", Model: "deep"}}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{schemas.OpenAI: {SafeguardsClassifier: pair}}))
+	all, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pair, all[schemas.OpenAI].SafeguardsClassifier)
+	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, ProviderConfig{SafeguardsClassifier: pair}))
+	got, err := store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Equal(t, pair, got.SafeguardsClassifier)
+	require.NoError(t, store.UpdateProvider(ctx, schemas.Anthropic, ProviderConfig{}))
+	got, err = store.GetProviderConfig(ctx, schemas.Anthropic)
+	require.NoError(t, err)
+	require.Nil(t, got.SafeguardsClassifier)
+}
+
+func TestSafeguardsClassifierDraftMigration(t *testing.T) {
+	store := setupRDBTestStore(t)
+	db := store.db.Load()
+	ctx := context.Background()
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{}))
+	require.NoError(t, db.Exec("UPDATE config_client SET safeguards_classifier = ?", "openai/reviewer").Error)
+	require.NoError(t, migrateTwoStageSafeguardsClassifiers(ctx, db, testMigrationLogger))
+	client, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &schemas.SafeguardsClassifier{Classifier: schemas.ProviderModel{Provider: "openai", Model: "reviewer"}, Reviewer: schemas.ProviderModel{Provider: "openai", Model: "reviewer"}}, client.SafeguardsClassifier)
+}

@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -347,5 +348,18 @@ func TestModelSupportsRootSchemaComposition(t *testing.T) {
 	for _, model := range []string{"gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-35-turbo", "chatgpt-4o-latest", "o3", "o4-mini",
 		"gpt-oss-20b", "openai/gpt-oss-120b", "claude-sonnet-4-6", "gemini-2.5-flash", ""} {
 		assert.False(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+}
+
+func TestSafeguardModelNames(t *testing.T) {
+	const canonical = `{"classifier":{"provider":"openai","model":"quick"},"reviewer":{"provider":"openrouter","model":"anthropic/deep"}}`
+	const qualified = `{"classifier_model":"openai/quick","reviewer_model":"openrouter/anthropic/deep"}`
+	const legacy = `{"stage1_model":"openai/quick","stage2_model":"openrouter/anthropic/deep"}`
+	for _, input := range []string{canonical, qualified, legacy} {
+		var models SafeguardsClassifier
+		require.NoError(t, json.Unmarshal([]byte(input), &models))
+		output, err := json.Marshal(models)
+		require.NoError(t, err)
+		require.JSONEq(t, canonical, string(output))
 	}
 }

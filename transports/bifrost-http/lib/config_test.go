@@ -28439,3 +28439,11 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 		})
 	}
 }
+
+func TestSafeguardClassifierModelEligibility(t *testing.T) {
+	cfg := &Config{}
+	require.True(t, cfg.SupportsClassifierScore(schemas.OpenAI, "gpt-6-luna"))
+	require.False(t, cfg.SupportsClassifierScore(schemas.Typesafe, "laya"))
+	require.False(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-6-luna"))
+	require.True(t, cfg.SupportsClassifierText(schemas.OpenAI, "gpt-4o-mini"))
+}
