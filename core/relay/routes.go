@@ -290,34 +290,50 @@ func stripSegmentParams(requestPath string) string {
 	return strings.Join(segments, "/")
 }
 
-// shadowRouteIDs returns the routes, other than matched, that a variant of the path matches. They
-// change nothing about routing; access checks them so a grant on a broad route cannot reach a
-// narrower route through /admin/, /admin;x or /Admin.
+// shadowRouteIDs returns the IDs of the routes, other than matched, that a variant of the path
+// matches. They change nothing about routing; access checks them so a grant on a broad route
+// cannot reach a narrower route through /admin/, /admin;x or /Admin.
 func (e *endpoint) shadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute) []string {
+	return routeIDs(e.variantRoutes(method, requestPath, headers, matched))
+}
+
+// routeIDs returns the routes' IDs once each, skipping routes saved without one.
+func routeIDs(routes []*compiledRoute) []string {
+	var out []string
+	for _, route := range routes {
+		if route.id != "" && !slices.Contains(out, route.id) {
+			out = append(out, route.id)
+		}
+	}
+	return out
+}
+
+// variantRoutes returns the routes, other than matched, that a variant of the path matches.
+func (e *endpoint) variantRoutes(method, requestPath string, headers map[string]string, matched *compiledRoute) []*compiledRoute {
 	if len(e.routes) == 0 {
 		return nil
 	}
-	var out []string
+	var out []*compiledRoute
 	for _, variant := range pathVariants(requestPath) {
 		if variant == requestPath {
 			continue
 		}
 		alt := e.matchRoute(method, variant, headers)
-		if alt == nil || alt.id == "" || alt == matched || slices.Contains(out, alt.id) {
+		if alt == nil || alt == matched || slices.Contains(out, alt) {
 			continue
 		}
-		out = append(out, alt.id)
+		out = append(out, alt)
 	}
 	if e.hasFold {
-		out = e.foldShadowRouteIDs(method, requestPath, headers, matched, out)
+		out = e.foldVariantRoute(method, requestPath, headers, matched, out)
 	}
 	return out
 }
 
-// foldShadowRouteIDs adds the route a case-insensitive upstream would pick: the first route, in
+// foldVariantRoute adds the route a case-insensitive upstream would pick: the first route, in
 // match order, that the request matches when both are compared without case. The lower-cased
 // variants above miss a route written with upper case, such as /v1/Admin.
-func (e *endpoint) foldShadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute, out []string) []string {
+func (e *endpoint) foldVariantRoute(method, requestPath string, headers map[string]string, matched *compiledRoute, out []*compiledRoute) []*compiledRoute {
 	upper := strings.ToUpper(method)
 	segments := strings.Split(strings.TrimPrefix(strings.ToLower(tidyPath(stripSegmentParams(requestPath))), "/"), "/")
 	for i := range e.routes {
@@ -329,8 +345,8 @@ func (e *endpoint) foldShadowRouteIDs(method, requestPath string, headers map[st
 		if route.method != upper || !glob.matchSegments(segments) || (len(route.headers) > 0 && !route.matchHeaders(headers, e.operatorHeaders)) {
 			continue
 		}
-		if route != matched && route.id != "" && !slices.Contains(out, route.id) {
-			out = append(out, route.id)
+		if route != matched && !slices.Contains(out, route) {
+			out = append(out, route)
 		}
 		return out
 	}

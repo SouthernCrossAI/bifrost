@@ -435,3 +435,17 @@ func TestPreviewStatusCheckOnADisabledRouteIsRefused(t *testing.T) {
 	assert.False(t, out.RouteAllowed)
 	assert.Contains(t, strings.Join(out.Notes, " "), "disabled")
 }
+
+// Under skip_route_check, the preview refuses a spelling of a route's path as a live call does.
+func TestPreviewRefusesPathVariantsOfARoute(t *testing.T) {
+	cfg := &schemas.RelayConfig{SkipRouteCheck: true, Routes: []schemas.RelayRouteConfig{{Method: "POST", Path: "/search", Usage: &schemas.RelayUsageConfig{CostPerRequest: schemas.Ptr(0.05)}}}}
+	for _, path := range []string{"/search/", "/search;x", "/SEARCH"} {
+		out, err := previewUsage(cfg, nil, UsagePreviewInput{Method: "POST", Path: path, ResponseContentType: "application/json"}, false)
+		require.NoError(t, err, path)
+		assert.False(t, out.RouteAllowed, path)
+		assert.Contains(t, out.Notes, "the path is another spelling of a route's path, which skip_route_check does not relay: the call is refused with 404", path)
+	}
+	out, err := previewUsage(cfg, nil, UsagePreviewInput{Method: "POST", Path: "/other", ResponseContentType: "application/json"}, false)
+	require.NoError(t, err)
+	assert.True(t, out.RouteAllowed, "a path no route takes is relayed")
+}

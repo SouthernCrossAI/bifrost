@@ -170,7 +170,13 @@ func (e *endpoint) plan(method, path string, headers map[string]string) plan {
 		p.usage, p.billing, p.body = route.usage, route.billable, route.bodyOverrides
 		p.index = route.configIndex
 	}
-	p.shadowIDs = e.shadowRouteIDs(method, path, headers, route)
+	variants := e.variantRoutes(method, path, headers, route)
+	if route == nil && p.allowed && len(variants) > 0 {
+		// Many upstreams serve /search/, /search;x and /SEARCH as /search, so an unmatched spelling
+		// of a route's path would skip that route's price and forced fields.
+		p.allowed = false
+	}
+	p.shadowIDs = routeIDs(variants)
 	p.stream = e.streamMode(route, path)
 	return p
 }
