@@ -611,6 +611,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 		}
 	}
 
+	defer endRealtimeAvatar(bifrostCtx, session, providerKey, model, &key, time.Now)
 	logErr := runRealtimeRelays(clientConn.conn,
 		func() error {
 			return h.relayClientToRealtimeProvider(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription", buffered)
@@ -1122,6 +1123,12 @@ func (h *WSRealtimeHandler) forwardRealtimeProviderFrame(
 			}
 			// Track session tool definitions from session.created/session.updated.
 			updateRealtimeSessionFromEvent(session, event)
+			if h.client != nil {
+				if bifrostErr := observeRealtimeAvatar(h.client, bifrostCtx, session, providerKey, model, &key, event, time.Now); bifrostErr != nil {
+					clientConn.writeRealtimeError(bifrostErr)
+					return true, nil
+				}
+			}
 			if event.Delta != nil && provider.ShouldAccumulateRealtimeOutput(event.Type) {
 				session.AppendRealtimeOutputText(event.Delta.Text)
 				session.AppendRealtimeOutputText(event.Delta.Transcript)

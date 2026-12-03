@@ -2786,6 +2786,7 @@ type OutputCostDetails struct {
 	ReasoningCost     float64 `json:"reasoning_cost,omitempty"`
 	CitationCost      float64 `json:"citation_cost,omitempty"`
 	SearchQueriesCost float64 `json:"search_queries_cost,omitempty"`
+	AvatarCost        float64 `json:"avatar_cost,omitempty"` // Realtime avatar time
 }
 
 // AdditionalCostDetails breaks AdditionalCost down by category; sub-fields sum to
@@ -2929,6 +2930,7 @@ func (a *OutputCostDetails) deepCopy() *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost,
 		CitationCost:      a.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost,
 	}
 }
 
@@ -2995,6 +2997,7 @@ func (a *OutputCostDetails) add(b *OutputCostDetails) *OutputCostDetails {
 		ReasoningCost:     a.ReasoningCost + b.ReasoningCost,
 		CitationCost:      a.CitationCost + b.CitationCost,
 		SearchQueriesCost: a.SearchQueriesCost + b.SearchQueriesCost,
+		AvatarCost:        a.AvatarCost + b.AvatarCost,
 	}
 }
 
