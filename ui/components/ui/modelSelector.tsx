@@ -46,6 +46,7 @@ interface ModelSelectorBaseProps {
 	unfiltered?: boolean;
 	/** Lists only models that serve decisions natively, matching the /api/models `decisions` flag. */
 	decisions?: boolean;
+	classifierText?: boolean;
 	/**
 	 * Search on the server (default). Set false to pull one page up front and filter it in
 	 * the browser — worth it only for small, fixed pools.
@@ -143,6 +144,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 		vks,
 		unfiltered = false,
 		decisions = false,
+	classifierText = false,
 		serverSearch = true,
 		pageSize = DEFAULT_PAGE_SIZE,
 		placeholder: placeholderProp,
@@ -196,7 +198,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 	const effectiveSearch = serverSearch ? (search === seededSearch ? search : (debouncedSearch as string)) : "";
 	useEffect(() => {
 		setPages(1);
-	}, [effectiveSearch, provider, unfiltered, decisions]);
+	}, [effectiveSearch, provider, unfiltered, decisions, classifierText]);
 
 	// Base models are the same catalog with the provider dimension collapsed, so only one of
 	// the two ever runs; the rest of the component works off whichever answered.
@@ -211,6 +213,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 			vks: vks && vks.length > 0 ? vks : undefined,
 			limit: pageSize * pages,
 			unfiltered,
+			classifierText,
 			decisions,
 		},
 		{ skip: idle || useBaseModels },

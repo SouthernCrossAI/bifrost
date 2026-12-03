@@ -337,3 +337,33 @@ test.describe('Client Settings', () => {
     expect(after.framework_config.openapi_url).toEqual(before.framework_config.openapi_url)
   })
 })
+
+test.describe('Auto mode classifier model picker', () => {
+  test.use({ skipAutoLogin: true })
+
+  test('preserves the model namespace under the selected provider', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    const model = 'anthropic/claude-sonnet-4'
+    await page.route('**/api/models?**', route => {
+      const provider = new URL(route.request().url()).searchParams.get('provider')
+      return route.fulfill({ json: { models: provider === 'openrouter' ? [{ provider, name: model }] : [], total: provider === 'openrouter' ? 1 : 0 } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    for (const field of ['classifier', 'reviewer']) {
+      const picker = page.getByTestId('client-settings-' + field)
+      await expect(picker).toBeDisabled()
+      await page.getByTestId('client-settings-' + field + '-provider').click()
+      await page.getByRole('option', { name: /openrouter/i }).click()
+      await picker.click()
+      await page.getByRole('option').filter({ hasText: model }).first().click()
+      await expect(picker).toContainText(model)
+    }
+    const saving = page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/config')
+    await page.getByTestId('client-settings-save-btn').click()
+    expect((await saving).postDataJSON().client_config.safeguards_classifier).toEqual({
+      classifier: { provider: 'openrouter', model },
+      reviewer: { provider: 'openrouter', model },
+    })
+  })
+})

@@ -388,11 +388,19 @@ export function LogMessageCell({
 // fallback attempts linked by parent_request_id. A settled batch or video nests
 // its cost row the same way, so a chain under one is "linked", not "fallbacks".
 function chainSummary(log: LogEntry, count: number, t: TFunction<"observability">): string {
-	if (log.batch_debug || log.video_debug) return t("logs.tree.linkedCount", { count });
+	if (log.batch_debug || log.video_debug || log.metadata?.safeguards_requested) return t("logs.tree.linkedCount", { count });
 	return t("logs.tree.fallbackCount", { count });
 }
 
+function classifierLabel(log: LogEntry, t: TFunction<"observability">): string {
+	const stage = log.metadata?.safeguard_stage;
+	if (Number(stage) === 1) return t("logs.tree.classifierModel");
+	if (Number(stage) === 2) return t("logs.tree.reviewerModel");
+	return t("logs.tree.safeguardsClassifier");
+}
+
 function nestedRowLabel(log: DisplayLogEntry, t: TFunction<"observability">): string {
+	if (log.metadata?.purpose === "safeguard_classifier") return classifierLabel(log, t);
 	if (log.__rowKind === "session-member") {
 		return log.__turn != null ? t("logs.tree.turnNumber", { turn: log.__turn }) : t("logs.tree.turn");
 	}
@@ -708,6 +716,11 @@ export const createColumns = (
 			cell: ({ row }) => {
 				return (
 					<Badge
+						title={
+							typeof row.original.metadata?.safeguard_tool_uses === "object" && row.original.metadata.safeguard_tool_uses !== null
+								? Object.entries(row.original.metadata.safeguard_tool_uses).map(([id, result]) => `${id} · ${result}`).join("\n")
+								: undefined
+						}
 						variant="outline"
 						className={cn(
 							"font-mono text-[11px] py-0.5 px-1.5 uppercase",
@@ -715,7 +728,10 @@ export const createColumns = (
 						)}
 					>
 						{showsPassthroughTag(row.original) && <PassthroughIcon testId="logs-table-passthrough-tag" />}
-						{getRequestTypeLabel(row.original.object, t)}
+						{row.original.metadata?.purpose === "safeguard_classifier"
+							? classifierLabel(row.original, t)
+							: getRequestTypeLabel(row.original.object, t)}
+						{typeof row.original.metadata?.safeguard_outcome === "string" && ` · ${row.original.metadata.safeguard_outcome}`}
 					</Badge>
 				);
 			},
@@ -873,6 +889,9 @@ export const createColumns = (
 							<TooltipContent>{t("logs.tree.sessionTotalTooltip", { count: sessionCount + 1 })}</TooltipContent>
 						</Tooltip>
 					);
+				}
+				if (groupedView && row.original.metadata?.safeguards_requested && row.original.children_cost) {
+					return <LogCostCell cost={(row.original.cost ?? 0) + row.original.children_cost} />;
 				}
 				if (row.original.cost == null) {
 					const batchCost = row.original.batch_debug?.accounting?.cost;

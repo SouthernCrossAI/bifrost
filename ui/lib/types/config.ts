@@ -688,6 +688,16 @@ export interface PassthroughPolicy {
 }
 
 // ProviderConfig matching Go's lib.ProviderConfig
+export interface ProviderModel {
+	provider: string;
+	model: string;
+}
+
+export interface SafeguardsClassifier {
+	classifier: ProviderModel;
+	reviewer: ProviderModel;
+}
+
 export interface ModelProviderConfig {
 	network_config?: NetworkConfig;
 	concurrency_and_buffer_size?: ConcurrencyAndBufferSize;
@@ -698,6 +708,7 @@ export interface ModelProviderConfig {
 	ignore_provider_cost?: boolean;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -730,6 +741,7 @@ export interface AddProviderRequest {
 	ignore_provider_cost?: boolean;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -746,6 +758,7 @@ export interface UpdateProviderRequest {
 	ignore_provider_cost?: boolean;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
+	safeguards_classifier?: SafeguardsClassifier | null;
 	prompt_cache?: PromptCacheConfig;
 	injected_tools?: InjectedTool[] | null;
 	passthrough?: PassthroughPolicy | null;
@@ -942,6 +955,7 @@ export interface CoreConfig {
 	log_retention_days: number;
 	enforce_auth_on_inference: boolean;
 	dual_credential_conflict_behavior?: "error" | "prefer_vk" | "prefer_idp";
+	safeguards_classifier?: SafeguardsClassifier | null;
 	extra_fields_placement?: "body" | "headers";
 	allowed_origins: string[];
 	allowed_headers: string[];

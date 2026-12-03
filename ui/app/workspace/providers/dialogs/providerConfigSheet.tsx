@@ -1,3 +1,4 @@
+import { SafeguardClassifierForm } from "../fragments/safeguardClassifierForm";
 import Provider from "@/components/provider";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -76,6 +77,7 @@ const availableTabs = (
 			label: t("providers.betaHeadersTab"),
 		});
 	}
+	tabs.push({ id: "safeguards", label: t("providers.safeguardsClassifier") });
 	tabs.push({
 		id: "prompt-cache",
 		label: t("providers.promptCaching"),
@@ -187,6 +189,9 @@ export default function ProviderConfigSheet({ show, onCancel, provider }: Props)
 							</TabsContent>
 							<TabsContent value="beta-headers">
 								<BetaHeadersFormFragment provider={provider} />
+							</TabsContent>
+							<TabsContent value="safeguards">
+								<SafeguardClassifierForm key={provider.name} provider={provider} />
 							</TabsContent>
 							<TabsContent value="prompt-cache">
 								<PromptCacheFormFragment provider={provider} />
