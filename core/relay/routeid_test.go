@@ -301,6 +301,27 @@ func TestShadowRoutesIgnoreCaseOfRoutePaths(t *testing.T) {
 	}
 }
 
+// TestShadowRoutesCoverRouteSpellings checks a route written with a trailing or doubled slash is
+// named for the plain path, since an upstream serves /v1/admin and /v1/admin/ alike.
+func TestShadowRoutesCoverRouteSpellings(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) }))
+	defer upstream.Close()
+	const broad, admin, keys = "dddddddd-0000-4000-8000-000000000041", "dddddddd-0000-4000-8000-000000000042", "dddddddd-0000-4000-8000-000000000043"
+	cfg := bearerConfig("api", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{{ID: broad, Method: "POST", Path: "/v1/**"}, {ID: admin, Method: "POST", Path: "/v1/admin/"}, {ID: keys, Method: "POST", Path: "/v1//keys"}}
+	m, pipeline := newTestManager(t, cfg)
+	for path, want := range map[string]string{"/v1/admin": admin, "/v1/Admin": admin, "/v1/keys": keys} {
+		_, bErr := m.Serve(testCtx(t), Request{Endpoint: "api", Method: "POST", Path: path, Headers: map[string]string{}})
+		require.Nil(t, bErr, path)
+		req := pipeline.pre[len(pipeline.pre)-1]
+		assert.Equal(t, broad, req.RouteID, "%s routes through the broad route", path)
+		assert.Equal(t, []string{want}, req.ShadowRouteIDs, "%s names the route written with extra slashes", path)
+	}
+	_, bErr := m.Serve(testCtx(t), Request{Endpoint: "api", Method: "POST", Path: "/v1/search", Headers: map[string]string{}})
+	require.Nil(t, bErr)
+	assert.Empty(t, pipeline.pre[len(pipeline.pre)-1].ShadowRouteIDs, "a path no route spells differently names none")
+}
+
 // TestShadowRoutesIgnoreNonASCIICase checks a route written with a non-ASCII upper-case letter is
 // also compared without case, so /v1/ädmin names a /v1/Ädmin route.
 func TestShadowRoutesIgnoreNonASCIICase(t *testing.T) {

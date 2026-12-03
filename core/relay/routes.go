@@ -43,9 +43,10 @@ type compiledRoute struct {
 	usage       resolvedUsage
 	// bodyOverrides are the forced body fields, the endpoint's merged under the route's.
 	bodyOverrides []bodyOverride
-	// foldGlob is glob lower-cased, set only for a path with upper case. Access compares it with the
-	// lower-cased request path, so /v1/ADMIN names a /v1/Admin route a case-insensitive upstream serves.
-	foldGlob *routeGlob
+	// normGlob is glob in its normal form (slashes tidied, ;params dropped, lower case), set only when
+	// that differs. The normal form of a request path is compared with it, so /v1/admin names a route
+	// written /v1/Admin or /v1/admin/ that an upstream serves alike.
+	normGlob *routeGlob
 	// job, jobParams and jobInterval are set for a route that starts an upstream job: the
 	// block itself, its settlement snapshot (built once here, attached to every start response)
 	// and the seconds until the first poll.
@@ -290,47 +291,69 @@ func stripSegmentParams(requestPath string) string {
 	return strings.Join(segments, "/")
 }
 
-// shadowRouteIDs returns the routes, other than matched, that a variant of the path matches. They
-// change nothing about routing; access checks them so a grant on a broad route cannot reach a
-// narrower route through /admin/, /admin;x or /Admin.
+// shadowRouteIDs returns the IDs of the routes, other than matched, that a variant of the path
+// matches. They change nothing about routing; access checks them so a grant on a broad route
+// cannot reach a narrower route through /admin/, /admin;x or /Admin.
 func (e *endpoint) shadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute) []string {
+	return routeIDs(e.variantRoutes(method, requestPath, headers, matched))
+}
+
+// routeIDs returns the routes' IDs once each, skipping routes saved without one.
+func routeIDs(routes []*compiledRoute) []string {
+	var out []string
+	for _, route := range routes {
+		if route.id != "" && !slices.Contains(out, route.id) {
+			out = append(out, route.id)
+		}
+	}
+	return out
+}
+
+// variantRoutes returns the routes, other than matched, that a variant of the path matches.
+func (e *endpoint) variantRoutes(method, requestPath string, headers map[string]string, matched *compiledRoute) []*compiledRoute {
 	if len(e.routes) == 0 {
 		return nil
 	}
-	var out []string
+	var out []*compiledRoute
 	for _, variant := range pathVariants(requestPath) {
 		if variant == requestPath {
 			continue
 		}
 		alt := e.matchRoute(method, variant, headers)
-		if alt == nil || alt.id == "" || alt == matched || slices.Contains(out, alt.id) {
+		if alt == nil || alt == matched || slices.Contains(out, alt) {
 			continue
 		}
-		out = append(out, alt.id)
+		out = append(out, alt)
 	}
-	if e.hasFold {
-		out = e.foldShadowRouteIDs(method, requestPath, headers, matched, out)
+	if e.hasNorm {
+		out = e.normVariantRoute(method, requestPath, headers, matched, out)
 	}
 	return out
 }
 
-// foldShadowRouteIDs adds the route a case-insensitive upstream would pick: the first route, in
-// match order, that the request matches when both are compared without case. The lower-cased
-// variants above miss a route written with upper case, such as /v1/Admin.
-func (e *endpoint) foldShadowRouteIDs(method, requestPath string, headers map[string]string, matched *compiledRoute, out []string) []string {
+// normalPath is a path's normal form: slashes tidied, ;params dropped and lower case, the spellings
+// an upstream may serve as one resource.
+func normalPath(p string) string {
+	return strings.ToLower(tidyPath(stripSegmentParams(p)))
+}
+
+// normVariantRoute adds the route an upstream that serves every spelling alike would pick: the first
+// route, in match order, whose normal form the request's normal form matches. The request variants
+// above miss a route written in another spelling, such as /v1/Admin or /v1/admin/.
+func (e *endpoint) normVariantRoute(method, requestPath string, headers map[string]string, matched *compiledRoute, out []*compiledRoute) []*compiledRoute {
 	upper := strings.ToUpper(method)
-	segments := strings.Split(strings.TrimPrefix(strings.ToLower(tidyPath(stripSegmentParams(requestPath))), "/"), "/")
+	segments := strings.Split(strings.TrimPrefix(normalPath(requestPath), "/"), "/")
 	for i := range e.routes {
 		route := &e.routes[i]
 		glob := &route.glob
-		if route.foldGlob != nil {
-			glob = route.foldGlob
+		if route.normGlob != nil {
+			glob = route.normGlob
 		}
 		if route.method != upper || !glob.matchSegments(segments) || (len(route.headers) > 0 && !route.matchHeaders(headers, e.operatorHeaders)) {
 			continue
 		}
-		if route != matched && route.id != "" && !slices.Contains(out, route.id) {
-			out = append(out, route.id)
+		if route != matched && !slices.Contains(out, route) {
+			out = append(out, route)
 		}
 		return out
 	}
@@ -438,9 +461,9 @@ func compileRoutesWithCostPolicy(cfg *schemas.RelayConfig, ignoreUpstreamCost bo
 
 			bodyOverrides: compileBodyOverrides(route.EffectiveBodyOverrides(cfg.BodyOverrides)),
 		}
-		if lower := strings.ToLower(route.Path); lower != route.Path {
-			fold := compileGlob(lower)
-			compiled.foldGlob = &fold
+		if norm := normalPath(route.Path); norm != route.Path {
+			normGlob := compileGlob(norm)
+			compiled.normGlob = &normGlob
 		}
 		if route.Job != nil {
 			// Validate ran on the config, so the snapshot marshals; a failure here would be a

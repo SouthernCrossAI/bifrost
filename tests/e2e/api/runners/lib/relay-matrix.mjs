@@ -428,6 +428,40 @@ export function routeMatchCases() {
 			path: "/v1/search",
 			want: { status: 404 },
 		},
+		// Another spelling of a priced route's path is refused, so it cannot skip the route's price
+		// as an unmatched call; the route and paths no route takes still relay.
+		...["/v1/search/", "/v1/search;x", "/V1/SEARCH"].map((path, i) => ({
+			id: `skip-route-check-variant-${i + 1}`,
+			skipRouteCheck: true,
+			routes: [{ method: "POST", path: "/v1/search", usage: { cost_per_request: 0.05 } }],
+			method: "POST",
+			path,
+			want: { status: 404 },
+		})),
+		{
+			id: "skip-route-check-variant-slashed-route",
+			skipRouteCheck: true,
+			routes: [{ method: "POST", path: "/v1/find/", usage: { cost_per_request: 0.05 } }],
+			method: "POST",
+			path: "/v1/find",
+			want: { status: 404 },
+		},
+		{
+			id: "skip-route-check-variant-route-still-priced",
+			skipRouteCheck: true,
+			routes: [{ method: "POST", path: "/v1/search", usage: { cost_per_request: 0.05 } }],
+			method: "POST",
+			path: "/v1/search",
+			want: { status: 200, route: "/v1/search", cost: 0.05 },
+		},
+		{
+			id: "skip-route-check-variant-other-path-relays",
+			skipRouteCheck: true,
+			routes: [{ method: "POST", path: "/v1/search", usage: { cost_per_request: 0.05 } }],
+			method: "POST",
+			path: "/v1/other/",
+			want: { status: 200, route: "", cost: 0.001 },
+		},
 	];
 }
 
