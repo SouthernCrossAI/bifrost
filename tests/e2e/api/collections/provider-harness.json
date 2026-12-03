@@ -309697,7 +309697,7 @@
               }
             },
             {
-              "name": "unsafe ids: a job id longer than 160 bytes is not tracked - relays-e2e",
+              "name": "long ids: a job id of 600 bytes is tracked, as the job table has no length cap - relays-e2e",
               "event": [
                 {
                   "listen": "prerequest",
@@ -309715,8 +309715,8 @@
                     "type": "text/javascript",
                     "exec": [
                       "// relay-e2e helpers (relayLog, upstreamHits, api, jobRows, metricLines, ...) are prepended by augment-provider-harness.mjs from lib/relay-e2e-matrix.mjs.",
-                      "expectStatus(200, 'unsafe id');",
-                      "relayLog(function (row) { pm.test('unsafe id: billed its fee, with the row saying why the job was not tracked', function () { var dump = JSON.stringify(row); pm.expect(near(row.cost, 0.01), dump).to.be.true; pm.expect(row.job_status, dump).to.eql('untracked'); pm.expect(row.job_id === undefined || row.job_id === null, dump).to.be.true; pm.expect((row.job_debug || {}).outcome, dump).to.eql('untracked'); pm.expect((row.job_debug || {}).last_error || '', dump).to.include('not safe to poll'); }); });"
+                      "expectStatus(200, 'long id');",
+                      "relayLog(function (row) { pm.test('long id: billed its fee and opened the job under the full id', function () { var dump = JSON.stringify(row); pm.expect(near(row.cost, 0.01), dump).to.be.true; pm.expect(row.job_id, dump).to.eql('j'.repeat(600)); pm.expect(row.job_status, dump).to.eql('started'); }); });"
                     ]
                   }
                 }
@@ -309754,7 +309754,7 @@
                 },
                 "body": {
                   "mode": "raw",
-                  "raw": "{\"id\":\"jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj\"}"
+                  "raw": "{\"id\":\"jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj\",\"finish_after_ms\":30000}"
                 }
               }
             },
